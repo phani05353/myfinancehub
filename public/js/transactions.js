@@ -92,16 +92,20 @@ const transactionsModule = {
     await this.applyFilters();
   },
 
-  // Light up the income button once the next payday (from the saved default) arrives.
+  // Light up the income button when anyone's payday (from their saved paycheck)
+  // arrives; the button then opens the form on that paycheck.
   markPayday() {
-    api('/api/income/default').then(info => {
+    api('/api/income/paychecks').then(info => {
       const btn = document.getElementById('income-btn');
       if (!btn) return;
       const today = new Date().toISOString().slice(0, 10);
-      const due = info?.saved && info.next_date && info.next_date <= today;
-      btn.classList.toggle('btn-success', !!due);
-      btn.classList.toggle('btn-ghost', !due);
-      btn.textContent = due ? `💰 Payday — log ${fmtCur(info.default.amount)}` : '💰 Add income';
+      const due = duePaychecks(info?.paychecks, today);
+      btn.classList.toggle('btn-success', due.length > 0);
+      btn.classList.toggle('btn-ghost', due.length === 0);
+      btn.textContent = due.length > 1 ? `💰 ${due.length} paydays due`
+        : due.length ? `💰 Payday — log ${due[0].earner} ${fmtCur(due[0].amount)}`
+        : '💰 Add income';
+      btn.onclick = () => this.openIncomeModal(due[0]?.id);
     }).catch(() => {});
   },
 
@@ -262,9 +266,15 @@ const transactionsModule = {
     `);
     document.getElementById('tx-form').onsubmit = e => { e.preventDefault(); this.submitAdd(); };
 
-    // Picking "+ Income" fills the default paycheck into any field still empty.
+    // Picking "+ Income" fills a saved paycheck (whoever's payday is due, else
+    // your own, else the first) into any field still empty.
     document.getElementById('type-income')?.addEventListener('click', async () => {
-      const def = (await api('/api/income/default').catch(() => null))?.default;
+      const [info, me] = await Promise.all([
+        api('/api/income/paychecks').catch(() => null),
+        api('/api/auth/me').catch(() => ({}))
+      ]);
+      const def = pickPaycheck(info?.paychecks, myEarnerName(me), new Date().toISOString().slice(0, 10))
+        || info?.suggestion;
       if (!def) return;
       const payeeEl  = document.getElementById('tx-payee');
       const amountEl = document.getElementById('tx-amount');
@@ -354,44 +364,50 @@ const transactionsModule = {
     } catch (e) { toast(e.message, 'error'); }
   },
 
-  // 💰 Add income: a short form pre-filled from the saved default paycheck (or,
-  // before one is saved, the most recent income). "Remember as default" saves
-  // the amount/payee/frequency — it ticks itself when you change them, so a raise
-  // is just: edit the amount, add. Saving the default is admin-only (server 403s).
-  async openIncomeModal() {
+  // 💰 Add income: a short form pre-filled from a saved paycheck. Each earner in
+  // the household (or each job) has one; the chips at the top switch between
+  // them. "Remember as …'s paycheck" saves amount/payee/frequency and ticks
+  // itself when you change them, so a raise is just: edit the amount, add.
+  // Saving or adding a paycheck is admin-only (server 403s); anyone can log.
+  async openIncomeModal(selectId) {
     const today = new Date().toISOString().slice(0, 10);
-    const [info, categories, payees] = await Promise.all([
-      api('/api/income/default').catch(() => ({ saved: false, default: null })),
+    const [info, categories, payees, me] = await Promise.all([
+      api('/api/income/paychecks').catch(() => ({ paychecks: [], suggestion: null })),
       api('/api/categories').catch(() => []),
-      api('/api/payees').catch(() => [])
+      api('/api/payees').catch(() => []),
+      api('/api/auth/me').catch(() => ({}))
     ]);
-    const def      = info.default || {};
-    const isAdmin  = document.body.dataset.role === 'admin';
-    const freqs    = { weekly: 'Weekly', biweekly: 'Every 2 weeks', monthly: 'Monthly' };
-    const freq     = def.frequency || 'weekly';
-    // A due (or missed) payday pre-fills its own date; otherwise today.
-    const date     = info.next_date && info.next_date <= today ? info.next_date : today;
-    const category = def.category || categories.find(c => /^(income|salary|paycheck)$/i.test(c)) || '';
-    const amount   = def.amount ? Number(def.amount).toFixed(2) : '';
-    const summary  = info.saved
-      ? `Default: ${fmtCur(def.amount)} · ${freqs[freq].toLowerCase()} from ${escHtml(def.payee)}`
-      : (def.payee ? 'Pre-filled from your last income — tick "Remember" to make it the default.'
-                   : 'Fill it in once and tick "Remember" — next time it\'s one tap.');
+    const paychecks = info.paychecks || [];
+    const isAdmin   = document.body.dataset.role === 'admin';
+    const myName    = myEarnerName(me);
+    const freqs     = { weekly: 'Weekly', biweekly: 'Every 2 weeks', monthly: 'Monthly' };
+    const pick      = paychecks.find(p => p.id === selectId) || pickPaycheck(paychecks, myName, today);
+    this._income = { paychecks, suggestion: info.suggestion, myName, today, categories, selected: null };
+
+    const earners = [...new Set([myName, ...paychecks.map(p => p.earner)].filter(Boolean))];
+    const chips = paychecks.map(p => `
+      <button type="button" class="paycheck-chip" data-id="${escHtml(p.id)}"
+        onclick="transactionsModule.selectPaycheck('${escHtml(p.id)}')">
+        ${isPaydayDue(p, today) ? '<span class="paycheck-due" title="Payday"></span>' : ''}
+        <span class="paycheck-chip-name">${escHtml(p.earner)}</span>
+        <span class="paycheck-chip-amt">${fmtCur(p.amount)}</span>
+      </button>`).join('') + (isAdmin && paychecks.length ? `
+      <button type="button" class="paycheck-chip paycheck-chip-new" data-id=""
+        onclick="transactionsModule.selectPaycheck('')">+ Someone else</button>` : '');
 
     openModal(`
       <h2>Add Income</h2>
-      <p style="font-size:12px;color:var(--text-muted);margin-top:4px">
-        ${summary}${info.last_date ? ` · last logged ${fmtDate(info.last_date)}` : ''}
-      </p>
+      ${chips ? `<div class="paycheck-chips" role="group" aria-label="Whose paycheck">${chips}</div>` : ''}
+      <p id="inc-summary" style="font-size:12px;color:var(--text-muted);margin-top:8px"></p>
       <form id="income-form" style="margin-top:16px">
         <div class="form-row">
           <div class="form-group">
             <label>Date *</label>
-            <input type="date" id="inc-date" value="${date}" required>
+            <input type="date" id="inc-date" value="${today}" required>
           </div>
           <div class="form-group">
             <label>Payee *</label>
-            <input type="text" id="inc-payee" value="${escHtml(def.payee || '')}" placeholder="e.g. Employer"
+            <input type="text" id="inc-payee" placeholder="e.g. Employer"
               list="payee-list" autocomplete="off" required>
             ${buildPayeeDatalist(payees)}
           </div>
@@ -399,29 +415,35 @@ const transactionsModule = {
         <div class="form-row">
           <div class="form-group">
             <label>Amount *</label>
-            <input type="number" id="inc-amount" value="${amount}" step="0.01" min="0.01" placeholder="2000.00" required>
+            <input type="number" id="inc-amount" step="0.01" min="0.01" placeholder="2000.00" required>
           </div>
           <div class="form-group">
             <label>Category</label>
-            ${buildCategorySelect(categories, category)}
+            ${buildCategorySelect(categories, '')}
           </div>
         </div>
         <div class="form-group" style="margin-bottom:16px">
           <label>Notes</label>
-          <textarea id="inc-notes" placeholder="Optional notes…">${escHtml(def.notes || '')}</textarea>
+          <textarea id="inc-notes" placeholder="Optional notes…"></textarea>
         </div>
         ${isAdmin ? `
-        <div class="form-row" style="margin-bottom:20px">
-          <div class="form-group" style="flex-direction:row;align-items:center;gap:10px">
-            <input type="checkbox" id="inc-remember" style="width:auto;margin:0" ${info.saved ? '' : 'checked'}>
-            <label for="inc-remember" style="margin:0;cursor:pointer">Remember as default paycheck</label>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Whose paycheck</label>
+            <input type="text" id="inc-earner" placeholder="Name" maxlength="60"
+              list="earner-list" autocomplete="off">
+            <datalist id="earner-list">${earners.map(n => `<option value="${escHtml(n)}">`).join('')}</datalist>
           </div>
           <div class="form-group">
             <label>Paid</label>
             <select id="inc-frequency">
-              ${Object.entries(freqs).map(([v, l]) => `<option value="${v}" ${v === freq ? 'selected' : ''}>${l}</option>`).join('')}
+              ${Object.entries(freqs).map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}
             </select>
           </div>
+        </div>
+        <div class="form-group" style="flex-direction:row;align-items:center;gap:10px;margin-bottom:20px">
+          <input type="checkbox" id="inc-remember" style="width:auto;margin:0">
+          <label for="inc-remember" id="inc-remember-label" style="margin:0;cursor:pointer">Remember this paycheck</label>
         </div>` : ''}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
@@ -431,17 +453,77 @@ const transactionsModule = {
     `);
     document.getElementById('income-form').onsubmit = e => { e.preventDefault(); this.submitIncome(); };
 
-    // Changing what the default holds ticks "Remember" so a raise sticks.
-    const remember = document.getElementById('inc-remember');
-    if (remember && info.saved) {
-      const differs = () =>
-        Number(document.getElementById('inc-amount').value) !== Number(def.amount) ||
-        document.getElementById('inc-payee').value.trim().toLowerCase() !== String(def.payee).toLowerCase() ||
-        (getTxCategory() || '') !== (def.category || '') ||
-        document.getElementById('inc-frequency').value !== freq;
-      ['inc-amount', 'inc-payee', 'tx-category', 'inc-frequency'].forEach(id =>
-        document.getElementById(id)?.addEventListener('input', () => { if (differs()) remember.checked = true; }));
+    // Changing what the selected paycheck holds ticks "Remember" so a raise sticks.
+    const differs = () => {
+      const p = this._income.selected;
+      if (!p) return false;
+      return Number(document.getElementById('inc-amount').value) !== Number(p.amount) ||
+        document.getElementById('inc-payee').value.trim().toLowerCase() !== String(p.payee).toLowerCase() ||
+        (getTxCategory() || '') !== (p.category || '') ||
+        document.getElementById('inc-frequency').value !== p.frequency ||
+        document.getElementById('inc-earner').value.trim() !== p.earner;
+    };
+    if (isAdmin) {
+      ['inc-amount', 'inc-payee', 'tx-category', 'inc-frequency', 'inc-earner'].forEach(id =>
+        document.getElementById(id)?.addEventListener('input', () => {
+          if (differs()) document.getElementById('inc-remember').checked = true;
+          this.labelRemember();
+        }));
     }
+    this.selectPaycheck(pick ? pick.id : '');
+  },
+
+  // Fill the income form from one saved paycheck, or ('') start a new one.
+  selectPaycheck(id) {
+    const st = this._income;
+    if (!st) return;
+    const freqs = { weekly: 'weekly', biweekly: 'every 2 weeks', monthly: 'monthly' };
+    const p = st.paychecks.find(x => x.id === id) || null;
+    st.selected = p;
+    document.querySelectorAll('.paycheck-chip').forEach(c => {
+      const on = c.dataset.id === (p ? p.id : '');
+      c.classList.toggle('active', on);
+      c.setAttribute('aria-pressed', on);
+    });
+
+    // A brand-new household with no paychecks yet starts from the latest income.
+    const first = !st.paychecks.length;
+    const src = p || (first ? (st.suggestion || {}) : {});
+    const set = (elId, v) => { const el = document.getElementById(elId); if (el) el.value = v; };
+    set('inc-date', p && isPaydayDue(p, st.today) ? p.next_date : st.today);
+    set('inc-payee', src.payee || '');
+    set('inc-amount', src.amount ? Number(src.amount).toFixed(2) : '');
+    set('inc-notes', src.notes || '');
+    set('inc-earner', p ? p.earner : (first ? st.myName : ''));
+    set('inc-frequency', src.frequency || 'weekly');
+    const sel = document.getElementById('tx-category');
+    if (sel) {
+      const want = src.category || st.categories.find(c => /^(income|salary|paycheck)$/i.test(c)) || '';
+      const match = Array.from(sel.options).find(o => o.value.toLowerCase() === want.toLowerCase());
+      sel.value = match ? match.value : '';
+      if (typeof onCategoryChange === 'function') onCategoryChange();
+    }
+    const remember = document.getElementById('inc-remember');
+    if (remember) remember.checked = !p;   // new paychecks are remembered by default
+    this.labelRemember();
+
+    const summary = document.getElementById('inc-summary');
+    if (summary) {
+      summary.textContent = p
+        ? `${p.earner}: ${fmtCur(p.amount)} ${freqs[p.frequency] || ''} from ${p.payee}` +
+          (p.last_date ? ` · last logged ${fmtDate(p.last_date)}` : '')
+        : first
+          ? (src.payee ? 'Pre-filled from your last income. Tick "Remember" to save it as a paycheck.'
+                       : 'Fill it in once and tick "Remember". Next time it\'s one tap.')
+          : 'Add another earner\'s paycheck. Fill it in once and next time it\'s one tap.';
+    }
+  },
+
+  labelRemember() {
+    const label = document.getElementById('inc-remember-label');
+    if (!label) return;
+    const who = document.getElementById('inc-earner')?.value.trim();
+    label.textContent = who ? `Remember as ${who}'s paycheck` : 'Remember this paycheck';
   },
 
   async submitIncome() {
@@ -452,20 +534,29 @@ const transactionsModule = {
       category: getTxCategory(),
       notes: document.getElementById('inc-notes').value || null
     };
+    const remember = document.getElementById('inc-remember')?.checked;
+    const earner = document.getElementById('inc-earner')?.value.trim();
+    if (remember && !earner) {
+      toast('Add whose paycheck this is, or untick "Remember"', 'error');
+      document.getElementById('inc-earner')?.focus();
+      return;
+    }
     try {
       const myEndpoint = await getCurrentPushEndpoint();
       const headers = myEndpoint ? { 'X-Push-Endpoint': myEndpoint } : {};
       await api('/api/transactions', { method: 'POST', body, headers });
 
       let msg = 'Income added';
-      if (document.getElementById('inc-remember')?.checked) {
-        const frequency = document.getElementById('inc-frequency').value;
+      if (remember) {
+        const paycheck = { ...body, earner, frequency: document.getElementById('inc-frequency').value };
+        const sel = this._income?.selected;
         try {
-          await api('/api/income/default', { method: 'PUT', body: { ...body, frequency } });
-          msg = 'Income added · default updated';
+          await api(sel ? `/api/income/paychecks/${encodeURIComponent(sel.id)}` : '/api/income/paychecks',
+                    { method: sel ? 'PUT' : 'POST', body: paycheck });
+          msg = `Income added · ${earner}'s paycheck saved`;
         } catch (e) {
           msg = null;
-          toast(`Income added, but the default wasn't saved: ${e.message}`, 'error');
+          toast(`Income added, but the paycheck wasn't saved: ${e.message}`, 'error');
         }
       }
       closeModal();
@@ -890,4 +981,25 @@ async function deleteCategory(name) {
           </div>`).join('');
     toast(`"${name}" removed`);
   } catch (e) { toast(e.message, 'error'); }
+}
+
+// ── Paycheck helpers (household income) ──────────────────────────────────────
+// A paycheck is "due" once its next payday (last logged + frequency) arrives.
+function isPaydayDue(p, today) { return !!(p?.next_date && p.next_date <= today); }
+
+function duePaychecks(paychecks, today) {
+  return (paychecks || []).filter(p => isPaydayDue(p, today))
+    .sort((a, b) => a.next_date.localeCompare(b.next_date));
+}
+
+// The name the signed-in person goes by, to find their own paycheck.
+function myEarnerName(me) {
+  return (me?.display_name || String(me?.username || '').split('@')[0] || '').trim();
+}
+
+// Which paycheck to offer first: the most overdue payday, else your own, else the first saved.
+function pickPaycheck(paychecks, myName, today) {
+  const list = paychecks || [];
+  const mine = myName && list.find(p => p.earner.toLowerCase() === myName.toLowerCase());
+  return duePaychecks(list, today)[0] || mine || list[0] || null;
 }

@@ -24,7 +24,7 @@ Analytics-first home page with a Monarch Money-style layout — pill navigation 
 
 ### Transactions
 - Add / edit / delete with an **Expense vs Income toggle**
-- **Default paycheck** — **💰 Add income** opens a pre-filled form (payee, amount, category, weekly / every-2-weeks / monthly). The next payday is worked out from the last logged paycheck; when it's due the button turns green and the form opens on that date. Got a raise? Edit the amount — "Remember as default" ticks itself — and add. Picking **+ Income** in the regular form fills the same default into empty fields. Changing the default is admin-only.
+- **Paychecks for everyone who works** — **💰 Add income** opens a pre-filled form with a chip for each earner's saved paycheck (payee, amount, category, weekly / every-2-weeks / monthly), so a two-income household logs either paycheck in one tap. Each paycheck's next payday is worked out from the last income logged from its payee; when one is due the button turns green ("Payday — log Sam $X", or "2 paydays due") and the form opens on that paycheck and date. Got a raise? Edit the amount ("Remember as …'s paycheck" ticks itself) and add. **+ Someone else** adds another earner. Picking **+ Income** in the regular form fills the due paycheck (else your own) into empty fields. Saving paychecks is admin-only; any member can log income.
 - **Smart category suggester** — tab out of the payee field and the category auto-fills based on your history with that merchant
 - **Receipt OCR auto-fill** — attach an image receipt and Tesseract.js reads it locally (no cloud, no LLM, no network calls during inference). Payee and amount fields pre-fill from common patterns like `TOTAL $X.XX` headers. Editable before save.
 - Filter by month / category / payee / keyword
@@ -425,8 +425,10 @@ All `/api/*` routes require an active session cookie. Admin-only routes are note
 | DELETE | `/api/categories/:name` | Remove a category |
 | GET | `/api/payees` | Distinct payee names |
 | GET | `/api/payees/suggest-category` | Smart category suggestion for a given payee |
-| GET | `/api/income/default` | Saved default paycheck (or a suggestion from the latest income) + `last_date` / `next_date` |
-| PUT | `/api/income/default` | Save the default paycheck `{ payee, amount, category, notes, frequency }` (admin) |
+| GET | `/api/income/paychecks` | Every earner's saved paycheck with `last_date` / `next_date`, plus a `suggestion` from the latest income while none are saved |
+| POST | `/api/income/paychecks` | Save a new paycheck `{ earner, payee, amount, category, notes, frequency }` (admin) |
+| PUT | `/api/income/paychecks/:id` | Update a paycheck, e.g. after a raise (admin) |
+| DELETE | `/api/income/paychecks/:id` | Remove a paycheck (admin) |
 
 ### Savings Goals
 

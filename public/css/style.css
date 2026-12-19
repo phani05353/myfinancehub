@@ -768,6 +768,25 @@ input[type="checkbox"] {
 .toggle-expense.active { background: rgba(248,113,113,0.2); color: var(--danger); border-color: var(--danger); }
 .toggle-income.active  { background: rgba(52,211,153,0.2);  color: var(--success); }
 
+/* Add Income: one chip per earner's saved paycheck */
+.paycheck-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.paycheck-chip {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 14px; min-height: 40px;
+  background: var(--surface2); color: var(--text-muted);
+  border: 1px solid var(--border-strong); border-radius: 999px;
+  font-size: 13px; font-weight: 600; cursor: pointer;
+  transition: all 0.15s; -webkit-tap-highlight-color: transparent;
+}
+.paycheck-chip:hover { color: var(--text); }
+.paycheck-chip.active { background: rgba(87,207,142,0.16); color: var(--success); border-color: var(--success); }
+.paycheck-chip-amt { font-weight: 500; opacity: 0.85; font-variant-numeric: tabular-nums; }
+.paycheck-chip-new { border-style: dashed; }
+.paycheck-due {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--success); box-shadow: 0 0 0 3px rgba(87,207,142,0.25);
+}
+
 /* ── MODAL ── */
 #modal-overlay {
   position: fixed;
