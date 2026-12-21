@@ -1,5 +1,7 @@
 const importModule = {
   async init() {
+    await loadPeople();
+    const multi = isMultiPerson();
     // Build last 24 months for export picker
     const monthOptions = [];
     const d = new Date();
@@ -34,7 +36,9 @@ const importModule = {
             <li>Full format: <code>Date, Payee, Category, Amount, Notes</code></li>
             <li>Date formats: <code>MM/DD/YYYY</code> or <code>YYYY-MM-DD</code></li>
             <li>Amount: negative = expense, positive = income</li>
+            ${multi ? `<li>Optional <code>Person</code> column (or <code>Owner</code> / <code>Who</code>): a household member's name or <code>Shared</code> — overrides the choice below for that row</li>` : ''}
           </ul>
+          ${multi ? `<p style="margin:8px 0 0;line-height:1.6">Rows go to the person you pick below. A <a href="#/rules" style="color:var(--accent)">rule</a> with a “Set person” action can reassign a row, and a Person column in the file beats both.</p>` : ''}
         </div>
 
         <form id="import-form">
@@ -56,6 +60,12 @@ const importModule = {
             </div>
           </div>
 
+          ${multi ? `
+          <div class="form-group" style="margin-top:16px;max-width:320px">
+            <label for="imp-person" style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em">Whose statement is this?</label>
+            ${personSelectHtml('imp-person', undefined)}
+          </div>` : ''}
+
           <div style="margin-top:18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
             <button type="submit" id="import-btn" class="btn btn-primary" disabled>Import Transactions</button>
             <span id="import-status" style="color:var(--text-muted);font-size:13px"></span>
@@ -72,6 +82,7 @@ const importModule = {
         </div>
         <p style="color:var(--text-muted);margin:4px 0 20px;font-size:13px;line-height:1.6">
           Download your transactions as a CSV or generate a printable PDF monthly report.
+          ${multi ? 'Both can cover everyone or one person. The CSV includes a <strong style="color:var(--text)">Person</strong> column (a name or “Shared”), so it re-imports cleanly.' : 'The CSV includes a Person column, so it re-imports cleanly.'}
         </p>
 
         <div style="display:flex;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:20px">
@@ -82,6 +93,15 @@ const importModule = {
               ${monthOptions.join('')}
             </select>
           </div>
+          ${multi ? `
+          <div style="flex:1;min-width:180px">
+            <label for="export-person" style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em">Export for</label>
+            <select id="export-person" class="tx-filter-select" style="width:100%">
+              <option value="all">Everyone</option>
+              ${peopleList().map(p => `<option value="${p.id}">${escHtml(p.name)}</option>`).join('')}
+              <option value="shared">Shared (household)</option>
+            </select>
+          </div>` : ''}
         </div>
 
         <div class="export-btn-row" style="display:flex;gap:12px;flex-wrap:wrap">
@@ -94,6 +114,7 @@ const importModule = {
         </div>
         <p style="margin-top:14px;font-size:12px;color:var(--text-muted);line-height:1.6">
           PDF opens a print-ready report in a new tab — use your browser's Save as PDF option.
+          ${multi ? 'Pick a person above to export just their (or the Shared) transactions.' : ''}
         </p>
       </div>
     `;
@@ -118,6 +139,13 @@ const importModule = {
       }
     });
     form.onsubmit = e => { e.preventDefault(); this.doImport(); };
+
+    // Default the PDF scope to the app-wide "whose money" filter.
+    const ep = document.getElementById('export-person');
+    if (ep) {
+      const cur = getPersonFilter();
+      if ([...ep.options].some(o => o.value === cur)) ep.value = cur;
+    }
   },
 
   setFile(file) {
@@ -127,12 +155,12 @@ const importModule = {
     this._file = file;
   },
 
-  clearFile() {
+  clearFile(keepResult = false) {
     this._file = null;
     document.getElementById('file-preview').style.display = 'none';
     document.getElementById('csv-file').value = '';
     document.getElementById('import-btn').disabled = true;
-    document.getElementById('import-result').innerHTML = '';
+    if (!keepResult) document.getElementById('import-result').innerHTML = '';
   },
 
   async doImport() {
@@ -145,6 +173,9 @@ const importModule = {
 
     const formData = new FormData();
     formData.append('csvfile', this._file);
+    // Whose statement: 'shared' or a person id (omitted = whoever is importing).
+    const who = readPersonSelect('imp-person');
+    if (who !== undefined) formData.append('person_id', who === null ? 'shared' : String(who));
 
     try {
       const res    = await fetch('/api/import/csv', { method: 'POST', body: formData });
@@ -163,6 +194,10 @@ const importModule = {
             <div><strong style="color:var(--text);font-size:18px">${result.skipped}</strong> <span style="color:var(--text-muted);font-size:12px">skipped (duplicates)</span></div>
             ${hasErrors ? `<div><strong style="color:var(--danger);font-size:18px">${result.errors.length}</strong> <span style="color:var(--text-muted);font-size:12px">errors</span></div>` : ''}
           </div>
+          ${who !== undefined && result.imported > 0 ? `
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-muted);margin-bottom:${hasErrors ? '12px' : '0'};margin-top:${hasErrors ? '0' : '12px'}">
+              Assigned to ${personBadge(who)} <span>unless a Person column or rule said otherwise</span>
+            </div>` : ''}
           ${hasErrors ? `
             <details style="margin-top:8px">
               <summary style="cursor:pointer;color:var(--danger);font-size:12px">Show ${result.errors.length} error(s)</summary>
@@ -175,7 +210,7 @@ const importModule = {
       `;
       if (result.imported > 0) {
         toast(`Imported ${result.imported} transaction${result.imported !== 1 ? 's' : ''}`);
-        this.clearFile();
+        this.clearFile(true); // keep the result summary on screen
       }
     } catch (e) {
       toast(e.message, 'error');
@@ -183,15 +218,18 @@ const importModule = {
         <div class="import-result error" style="margin-top:18px;padding:16px;border-radius:var(--radius-sm);background:var(--surface2);border-left:3px solid var(--danger);color:var(--text)"><strong style="color:var(--danger)">Error:</strong> ${escHtml(e.message)}</div>
       `;
     } finally {
-      btn.disabled = false;
+      btn.disabled = !this._file;
       btn.textContent = 'Import Transactions';
     }
   },
 
   exportCSV() {
-    const month = document.getElementById('export-month').value;
-    const url   = '/api/export/csv' + (month ? `?month=${month}` : '');
-    window.location.href = url;
+    const month  = document.getElementById('export-month').value;
+    const person = document.getElementById('export-person')?.value || 'all';
+    const qs = new URLSearchParams();
+    if (month) qs.set('month', month);
+    if (person !== 'all') qs.set('person', person);
+    window.location.href = '/api/export/csv' + (qs.toString() ? `?${qs}` : '');
   },
 
   async exportPDF() {
@@ -200,13 +238,20 @@ const importModule = {
       ? new Date(month + '-02').toLocaleString('default', { month: 'long', year: 'numeric' })
       : 'All Time';
 
+    // Optional person scope (the data endpoints and the CSV export accept ?person=).
+    const epSel = document.getElementById('export-person');
+    const scope = epSel ? epSel.value : 'all';
+    const qPerson = scope && scope !== 'all' ? `&person=${encodeURIComponent(scope)}` : '';
+    const scopeLabel = scope === 'all' ? '' : (scope === 'shared' ? 'Shared' : personName(scope));
+    const showPerson = isMultiPerson();
+
     const qMonth = month ? `?month=${month}` : '';
-    const qLimit = '&limit=500';
+    const q = month ? `${qMonth}${qPerson}` : (qPerson ? `?${qPerson.slice(1)}` : '');
 
     const [txData, summary, budgets] = await Promise.all([
-      fetch('/api/transactions' + qMonth.replace('?','?') + (month ? qLimit : '?limit=500')).then(r => r.json()),
-      month ? fetch('/api/transactions/summary' + qMonth).then(r => r.json()) : Promise.resolve(null),
-      month ? fetch('/api/budgets/status' + qMonth).then(r => r.json()).catch(() => []) : Promise.resolve([])
+      fetch('/api/transactions' + (month ? `${qMonth}&limit=500` : '?limit=500') + qPerson).then(r => r.json()),
+      month ? fetch('/api/transactions/summary' + q).then(r => r.json()) : Promise.resolve(null),
+      month ? fetch('/api/budgets/status' + q).then(r => r.json()).catch(() => []) : Promise.resolve([])
     ]);
 
     const rows = txData.rows || [];
@@ -219,16 +264,21 @@ const importModule = {
       let h = 0;
       for (const c of String(payee)) h = (Math.imul(h, 31) + c.charCodeAt(0)) | 0;
       const col = COLORS[Math.abs(h) % COLORS.length];
-      return `<span class="av" style="background:${col}">${(payee.trim()[0] || '?').toUpperCase()}</span>`;
+      return `<span class="av" style="background:${col}">${escHtml((String(payee || '').trim()[0] || '?').toUpperCase())}</span>`;
+    };
+    const personCell = id => {
+      const c = safeColor(personColor(id));
+      return `<span class="payee-cell"><span class="pdot" style="background:${c}"></span>${escHtml(personName(id))}</span>`;
     };
 
     const txRows = rows.map(r => `
       <tr>
-        <td>${r.date}</td>
-        <td><span class="payee-cell">${avatar(r.payee, r.amount)}<span>${r.payee || ''}</span></span></td>
-        <td>${r.category || '—'}</td>
+        <td>${escHtml(r.date)}</td>
+        <td><span class="payee-cell">${avatar(r.payee, r.amount)}<span>${escHtml(r.payee || '')}</span></span></td>
+        <td>${escHtml(r.category || '—')}</td>
+        ${showPerson ? `<td>${personCell(r.person_id)}</td>` : ''}
         <td class="${r.amount >= 0 ? 'income' : 'expense'}" style="text-align:right">${fmt(r.amount)}</td>
-        <td style="color:#666">${r.notes || ''}</td>
+        <td style="color:#666">${escHtml(r.notes || '')}</td>
       </tr>`).join('');
 
     const summaryHtml = summary ? `
@@ -238,6 +288,23 @@ const importModule = {
         <div class="sum-box"><div class="sum-label">Net</div><div class="sum-val ${summary.net >= 0 ? 'income' : 'expense'}">${fmt(summary.net)}</div></div>
         <div class="sum-box"><div class="sum-label">Transactions</div><div class="sum-val">${rows.length}</div></div>
       </div>` : '';
+
+    // Whole-household split (only on an Everyone report with more than one person).
+    const byPerson = (summary && Array.isArray(summary.by_person) && showPerson && !scopeLabel)
+      ? summary.by_person.filter(p => p.income || p.expenses || p.tx_count) : [];
+    const byPersonHtml = byPerson.length ? `
+      <h2 style="margin:0 0 10px">By person</h2>
+      <table style="margin-bottom:24px">
+        <thead><tr><th>Person</th><th style="text-align:right">Income</th><th style="text-align:right">Expenses</th><th style="text-align:right">Net</th></tr></thead>
+        <tbody>
+          ${byPerson.map(p => `<tr>
+            <td>${personCell(p.person_id)}</td>
+            <td style="text-align:right" class="income">${fmt(p.income || 0)}</td>
+            <td style="text-align:right" class="expense">${fmt(Math.abs(p.expenses || 0))}</td>
+            <td style="text-align:right" class="${(p.net || 0) >= 0 ? 'income' : 'expense'}">${fmt(p.net || 0)}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>` : '';
 
     const budgetHtml = budgets.length > 0 ? `
       <h2 style="margin:28px 0 10px">Budget Status</h2>
@@ -250,7 +317,7 @@ const importModule = {
             const col  = pct > 100 ? '#f87171' : pct >= 80 ? '#fbbf24' : '#34d399';
             const lbl  = pct > 100 ? 'Over' : pct >= 80 ? 'Near limit' : 'On track';
             return `<tr>
-              <td>${b.category}</td>
+              <td>${escHtml(b.category)}</td>
               <td style="text-align:right">${fmt(b.budget)}</td>
               <td style="text-align:right">${fmt(b.spent)}</td>
               <td style="text-align:right;color:${rem < 0 ? '#f87171' : '#34d399'}">${fmt(rem)}</td>
@@ -261,7 +328,7 @@ const importModule = {
       </table>` : '';
 
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
-    <title>MyFinanceHub — ${monthLabel}</title>
+    <title>MyFinanceHub — ${monthLabel}${scopeLabel ? ' — ' + escHtml(scopeLabel) : ''}</title>
     <style>
       * { box-sizing: border-box; margin: 0; padding: 0; }
       body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 13px; color: #1a1a2e; padding: 32px; }
@@ -280,6 +347,7 @@ const importModule = {
       tr:last-child td { border-bottom: none; }
       h2 { font-size: 15px; color: #333; margin-bottom: 10px; }
       .payee-cell { display: flex; align-items: center; gap: 8px; }
+      .pdot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
       .av { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; color: #fff; font-size: 11px; font-weight: 700; flex-shrink: 0; }
       .footer { margin-top: 32px; font-size: 11px; color: #aaa; text-align: center; border-top: 1px solid #eee; padding-top: 12px; }
       @media print { body { padding: 16px; } }
@@ -288,18 +356,20 @@ const importModule = {
       <div class="header">
         <div>
           <h1>MyFinanceHub</h1>
-          <div class="sub">Monthly Report — ${monthLabel}</div>
+          <div class="sub">Monthly Report — ${monthLabel}${scopeLabel ? ` · ${escHtml(scopeLabel)} only` : ''}</div>
         </div>
         <div style="font-size:12px;color:#888">Generated ${new Date().toLocaleDateString('en-US', { dateStyle: 'long' })}</div>
       </div>
 
       ${summaryHtml}
 
+      ${byPersonHtml}
+
       ${budgetHtml}
 
       <h2 style="margin-bottom:10px;${budgets.length ? 'margin-top:28px' : ''}">Transactions (${rows.length})</h2>
       <table>
-        <thead><tr><th>Date</th><th>Payee</th><th>Category</th><th style="text-align:right">Amount</th><th>Notes</th></tr></thead>
+        <thead><tr><th>Date</th><th>Payee</th><th>Category</th>${showPerson ? '<th>Person</th>' : ''}<th style="text-align:right">Amount</th><th>Notes</th></tr></thead>
         <tbody>${txRows}</tbody>
       </table>
 

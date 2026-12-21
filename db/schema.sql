@@ -106,9 +106,33 @@ CREATE TABLE IF NOT EXISTS savings_goals (
     updated_at    TEXT    DEFAULT (datetime('now'))
 );
 
+-- Household members. A transaction/subscription/reminder/contribution's
+-- person_id points here; NULL means "Shared" (the household as a whole).
+-- user_id links a person to their login, so their entries default to them.
+CREATE TABLE IF NOT EXISTS people (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    UNIQUE NOT NULL COLLATE NOCASE,
+    color       TEXT    NOT NULL,
+    user_id     INTEGER UNIQUE REFERENCES users(id),
+    active      INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT    DEFAULT (datetime('now'))
+);
+
+-- Who put money into (or took it out of) a savings goal. saved_amount on the
+-- goal stays the running total; these rows explain it per person.
+CREATE TABLE IF NOT EXISTS savings_contributions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id     INTEGER NOT NULL REFERENCES savings_goals(id) ON DELETE CASCADE,
+    person_id   INTEGER REFERENCES people(id),
+    amount      REAL    NOT NULL,
+    date        TEXT    NOT NULL,
+    created_at  TEXT    DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_transactions_date     ON transactions(date);
 CREATE INDEX IF NOT EXISTS idx_transactions_payee    ON transactions(payee);
 CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_reminders_due_date    ON reminders(due_date);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_due     ON subscriptions(next_due_date);
 CREATE INDEX IF NOT EXISTS idx_savings_goals_active   ON savings_goals(active);
+CREATE INDEX IF NOT EXISTS idx_contributions_goal     ON savings_contributions(goal_id);

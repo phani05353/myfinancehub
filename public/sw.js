@@ -1,5 +1,5 @@
 // Bumped on each release so stale clients pick up new assets.
-const CACHE = 'finance-hub-v26';
+const CACHE = 'finance-hub-v27';
 
 const SHELL = [
   '/',
@@ -14,6 +14,7 @@ const SHELL = [
   '/js/ask.js',
   '/js/import.js',
   '/js/yearreview.js',
+  '/js/people.js',
   '/js/rules.js',
   '/manifest.json',
   '/icons/icon-192.png',

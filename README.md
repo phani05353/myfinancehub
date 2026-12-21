@@ -4,6 +4,16 @@ A self-hosted personal finance tracker for households. Import transactions via C
 
 ## Features
 
+### Household — more than one person
+Every transaction, subscription, bill and savings contribution belongs to a **person** or to **Shared** (the household as a whole), so a two-income home sees who earned and who spent everywhere:
+- **One "whose money" filter for the whole app** — *Everyone · each person · Shared* chips on every page; pick one and the dashboard, transactions, charts, budget, bills, subscriptions and year review all follow (remembered between visits).
+- **Splits everywhere** — income and spending by person on the dashboard (plus income bars stacked by person), *Income by person* / *Spending by person* / *Categories by person* charts, who-spent-it bars under each budget, who-saved-what on each goal, per-person cards in Year in Review, and *Who earned / Who spent* in the monthly email and the month-end push.
+- **👥 Household page** (`#/people`) — each person's month and year, their paychecks and linked login; admins add, rename, recolour, link a login, or remove a person (moving their entries to Shared or merging them into someone else).
+- **Assigning** — new entries default to whoever is signed in; every form has a *Whose* picker; **rules** can *Assign to person* (e.g. payee contains "Clinic" → Sam); CSV import takes a *whose statement* choice or a `Person` column; scanned receipts go to the uploader; export includes `Person`.
+- **Logins** — an admin/member signing in through Authentik gets a person automatically (or is linked to one with the same name). Viewers don't.
+- **Ask** understands people ("Income by person per month this year").
+- **Upgrading** — on first boot every existing entry is given to the first admin (the only earner until then), except income from another person's saved paycheck, which goes to them.
+
 ### Dashboard
 Analytics-first home page with a Monarch Money-style layout — pill navigation on desktop, bottom nav on mobile.
 
@@ -24,7 +34,7 @@ Analytics-first home page with a Monarch Money-style layout — pill navigation 
 
 ### Transactions
 - Add / edit / delete with an **Expense vs Income toggle**
-- **Paychecks for everyone who works** — **💰 Add income** opens a pre-filled form with a chip for each earner's saved paycheck (payee, amount, category, weekly / every-2-weeks / monthly), so a two-income household logs either paycheck in one tap. Each paycheck's next payday is worked out from the last income logged from its payee; when one is due the button turns green ("Payday — log Sam $X", or "2 paydays due") and the form opens on that paycheck and date. Got a raise? Edit the amount ("Remember as …'s paycheck" ticks itself) and add. **+ Someone else** adds another earner. Picking **+ Income** in the regular form fills the due paycheck (else your own) into empty fields. Saving paychecks is admin-only; any member can log income.
+- **Paychecks for everyone who works** — **💰 Add income** opens a pre-filled form with a chip for each earner's saved paycheck (payee, amount, category, weekly / every-2-weeks / monthly), so a two-income household logs either paycheck in one tap. Each paycheck's next payday is worked out from the last income logged from its payee; when one is due the button turns green ("Payday — log Sam $X", or "2 paydays due") and the form opens on that paycheck and date. Got a raise? Edit the amount ("Remember as …'s paycheck" ticks itself) and add. **+ Someone else** adds another earner. Picking **+ Income** in the regular form fills the due paycheck (else your own) into empty fields. Each paycheck belongs to a household person, and its payday is tracked per person, so two people at one employer don't collide. Saving paychecks is admin-only; any member can log income.
 - **Smart category suggester** — tab out of the payee field and the category auto-fills based on your history with that merchant
 - **Receipt OCR auto-fill** — attach an image receipt and Tesseract.js reads it locally (no cloud, no LLM, no network calls during inference). Payee and amount fields pre-fill from common patterns like `TOTAL $X.XX` headers. Editable before save.
 - Filter by month / category / payee / keyword
@@ -426,7 +436,7 @@ All `/api/*` routes require an active session cookie. Admin-only routes are note
 | GET | `/api/payees` | Distinct payee names |
 | GET | `/api/payees/suggest-category` | Smart category suggestion for a given payee |
 | GET | `/api/income/paychecks` | Every earner's saved paycheck with `last_date` / `next_date`, plus a `suggestion` from the latest income while none are saved |
-| POST | `/api/income/paychecks` | Save a new paycheck `{ earner, payee, amount, category, notes, frequency }` (admin) |
+| POST | `/api/income/paychecks` | Save a new paycheck `{ person_id, payee, amount, category, notes, frequency }` (admin) |
 | PUT | `/api/income/paychecks/:id` | Update a paycheck, e.g. after a raise (admin) |
 | DELETE | `/api/income/paychecks/:id` | Remove a paycheck (admin) |
 
@@ -478,7 +488,22 @@ All `/api/*` routes require an active session cookie. Admin-only routes are note
 | GET | `/api/charts/spending-trend` | Income vs expenses over N months |
 | GET | `/api/charts/spending-heatmap` | Daily expense totals for a year — `?year=YYYY` |
 | GET | `/api/charts/available-months` | Months with transaction data |
-| GET | `/api/year-review/:year` | Aggregated year-end stats |
+| GET | `/api/year-review/:year` | Aggregated year-end stats, plus `by_person` / `monthly_by_person` |
+| GET | `/api/charts/person-monthly` | Income and spending per person per month — `?months=N` or `?range=ytd` |
+| GET | `/api/charts/category-by-person` | Spending per category per person — `?month=YYYY-MM` |
+
+Every chart and report above (and `/api/transactions`, `/api/transactions/summary`, `/api/budgets/status`, `/api/subscriptions`) takes `?person=<id>|shared|me`.
+
+### Household people
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/people` | Household people (`?all=1` includes inactive), the Shared bucket, and which one is you |
+| GET | `/api/people/summary` | Income / spending / net per person — `?month=YYYY-MM` or `?year=YYYY` |
+| GET | `/api/people/logins` | Logins that can be linked to a person |
+| POST | `/api/people` | Add a person `{ name, color?, user_id? }` (admin) |
+| PUT | `/api/people/:id` | Rename, recolour, link/unlink a login, deactivate (admin) |
+| DELETE | `/api/people/:id` | Remove a person; their entries move to `?into=<id>` or Shared (admin) |
 
 ### Rules Engine
 

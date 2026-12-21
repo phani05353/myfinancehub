@@ -38,7 +38,8 @@ async function callLlmJson({ model, prompt, images }) {
   });
 }
 
-module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptText }) => ({
+// splitByPerson(db, where, params) → per-person income/expenses (server.js).
+module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptText, splitByPerson = () => [] }) => ({
 
   // ── Bills ──────────────────────────────────────────────────────────────────
   async findDueBills(daysAhead = 1) {
@@ -248,9 +249,11 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
 
     const monthLabel = new Date(prev + '-01T00:00:00')
       .toLocaleString('en-US', { month: 'long' });
+    const byPerson = splitByPerson(db, "strftime('%Y-%m', date) = ?", [prev]);
 
     return {
       month: prev,
+      byPerson,
       monthLabel,
       spent: totals.spent,
       income: totals.income,
@@ -353,7 +356,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // Insert a transaction from the extracted fields. Flagged needs_review = 1 and
   // source = 'receipt-ai' so it surfaces for confirmation rather than being
   // silently trusted. Amount is stored negative (expense), per app convention.
-  async createTransactionFromReceipt({ extracted, receiptFile }) {
+  async createTransactionFromReceipt({ extracted, receiptFile, personId = null }) {
     const today = new Date().toISOString().slice(0, 10);
     // Every field is clamped first (lib/receipt-sanitize.js): the model copies
     // whatever is printed on the photo, and these columns are later read by
@@ -374,11 +377,13 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
       .filter(Boolean).join('\n').slice(0, 1000);
 
     const resolved = applyRules({ payee, amount, notes, category: clean.category });
+    // Whose receipt: a set_person rule, else whoever uploaded it (null = Shared).
+    const owner = resolved.person_id !== undefined ? resolved.person_id : (personId ?? null);
 
     const result = db.prepare(
-      "INSERT INTO transactions (date, payee, category, amount, notes, source, receipt_path, needs_review) " +
-      "VALUES (?, ?, ?, ?, ?, 'receipt-ai', ?, 1)"
-    ).run(date, payee, resolved.category, amount, notes, receiptFile);
+      "INSERT INTO transactions (date, payee, category, amount, notes, source, receipt_path, needs_review, person_id) " +
+      "VALUES (?, ?, ?, ?, ?, 'receipt-ai', ?, 1, ?)"
+    ).run(date, payee, resolved.category, amount, notes, receiptFile, owner);
 
     return db.prepare('SELECT * FROM transactions WHERE id = ?').get(result.lastInsertRowid);
   },
@@ -619,6 +624,10 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
       .filter(b => b.spent > 0)
       .map(b => ({ category: b.category, budget: b.budget, spent: b.spent, pct: (b.spent / b.budget) * 100 }));
 
+    // Who earned and who spent (Shared = household). Only worth showing once
+    // there's more than one person in the month.
+    const byPerson = splitByPerson(db, "strftime('%Y-%m', date) = ?", [month]);
+
     const monthLabel = new Date(month + '-01T00:00:00')
       .toLocaleString('en-US', { month: 'long', year: 'numeric' });
 
@@ -637,7 +646,8 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
       topCategories,
       topMerchants,
       biggestExpenses,
-      budgets
+      budgets,
+      byPerson
     };
   },
 

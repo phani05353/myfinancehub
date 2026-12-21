@@ -9,24 +9,52 @@ function nextDueFrom(lastDate, monthsSeen) {
   return d.toISOString().slice(0, 10);
 }
 
+// Monthly-normalised cost of one subscription (monthly ×1, yearly ÷12, weekly ×4.33).
+// Keep in step with the server's AGENT subscriptions topic.
+function subMonthlyCost(s) {
+  if (s.billing_cycle === 'monthly') return Math.abs(s.amount);
+  if (s.billing_cycle === 'yearly') return Math.abs(s.amount) / 12;
+  if (s.billing_cycle === 'weekly') return Math.abs(s.amount) * 4.33;
+  return 0;
+}
+
 const subscriptionsModule = {
   async init() {
+    await loadPeople();
     await this.render();
   },
 
+  // "Whose" form field — only shown when there is more than one person to pick from.
+  whoFieldHtml(selectId, selected, extraStyle = '') {
+    if (!isMultiPerson()) return '';
+    return `<div class="form-group" style="${extraStyle}"><label>Whose</label>${personSelectHtml(selectId, selected)}</div>`;
+  },
+
+  // person_id to send: the select's value, or `fallback` when the field isn't shown.
+  readWho(selectId, fallback) {
+    const v = readPersonSelect(selectId);
+    return v === undefined ? fallback : v;
+  },
+
   async render() {
-    const subs = await api('/api/subscriptions');
+    const subs = await api('/api/subscriptions' + personQS('?'));
     const active = subs.filter(s => s.active);
     const paused = subs.filter(s => !s.active);
 
-    const monthlyTotal = active.reduce((a, s) => {
-      if (s.billing_cycle === 'monthly') return a + Math.abs(s.amount);
-      if (s.billing_cycle === 'yearly') return a + Math.abs(s.amount) / 12;
-      if (s.billing_cycle === 'weekly') return a + Math.abs(s.amount) * 4.33;
-      return a;
-    }, 0);
+    const monthlyTotal = active.reduce((a, s) => a + subMonthlyCost(s), 0);
 
     const yearlyTotal = monthlyTotal * 12;
+
+    // Per-person split of the monthly cost (Everyone view of a multi-person household only).
+    let splitHtml = '';
+    if (isMultiPerson() && getPersonFilter() === 'all' && monthlyTotal > 0) {
+      const byPerson = new Map();
+      active.forEach(s => {
+        const k = s.person_id ?? null;
+        byPerson.set(k, (byPerson.get(k) || 0) + subMonthlyCost(s));
+      });
+      splitHtml = splitBarHtml([...byPerson].map(([person_id, value]) => ({ person_id, value })));
+    }
 
     document.getElementById('view').innerHTML = `
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px">
@@ -36,6 +64,7 @@ const subscriptionsModule = {
           <button class="btn btn-primary" onclick="subscriptionsModule.openAddModal()">+ Add</button>
         </div>
       </div>
+      ${isMultiPerson() ? `<div style="margin:-8px 0 16px">${personFilterBar()}</div>` : ''}
 
       <div class="stats-grid" style="margin-bottom:24px">
         <div class="stat-card">
@@ -56,6 +85,12 @@ const subscriptionsModule = {
         </div>
       </div>
 
+      ${splitHtml ? `
+      <div class="card" style="margin-bottom:20px">
+        <h2 style="margin-bottom:10px">Monthly cost by person</h2>
+        ${splitHtml}
+      </div>` : ''}
+
       <div class="card">
         <h2>Active Subscriptions</h2>
         ${this.renderTable(active, true)}
@@ -67,6 +102,7 @@ const subscriptionsModule = {
         ${this.renderTable(paused, false)}
       </div>` : ''}
     `;
+    bindPersonFilter(() => this.render());
   },
 
   // Friendly "renews" label, Maple-style (Renews tomorrow / in N days)
@@ -100,7 +136,7 @@ const subscriptionsModule = {
             ${payeeLogoHtml(s.name, -1)}
             <div class="list-row-main">
               <div class="list-row-title">${escHtml(s.name)}${s.category ? ` <span class="badge badge-gray">${escHtml(s.category)}</span>` : ''}</div>
-              <div class="list-row-sub" style="${dueCls}">${this.renewsLabel(s.next_due_date, isOverdue)}</div>
+              <div class="list-row-sub" style="${dueCls}">${this.renewsLabel(s.next_due_date, isOverdue)}${isMultiPerson() ? ` <span style="margin-left:6px">${personBadge(s.person_id)}</span>` : ''}</div>
             </div>
             <div class="list-row-trail">
               <div class="list-row-amount">${fmt(-Math.abs(s.amount))}<span style="font-size:11px;color:var(--text-muted);font-weight:500">${cycleShort[s.billing_cycle] || ''}</span></div>
@@ -190,6 +226,11 @@ const subscriptionsModule = {
                     <input type="date" id="ds-due-${i}" value="${nextDueFrom(s.last_date, s.months_seen)}"
                       style="padding:4px 8px;font-size:12px">
                   </div>
+                  ${isMultiPerson() ? `
+                  <div style="display:flex;flex-direction:column;gap:4px">
+                    <label style="font-size:11px;color:var(--text-muted)">Whose</label>
+                    ${personSelectHtml(`ds-person-${i}`).replace('<select ', '<select style="padding:4px 8px;font-size:12px;width:auto" ')}
+                  </div>` : ''}
                 </div>
               </div>
             </div>
@@ -217,7 +258,8 @@ const subscriptionsModule = {
               amount: parseFloat(document.getElementById(`ds-amt-${i}`).value),
               billing_cycle: document.getElementById(`ds-cycle-${i}`).value,
               next_due_date: document.getElementById(`ds-due-${i}`).value,
-              category: suggestions[i].category || null
+              category: suggestions[i].category || null,
+              person_id: this.readWho(`ds-person-${i}`, myPersonId())
             }
           });
           added++;
@@ -272,6 +314,7 @@ const subscriptionsModule = {
           <label>Notes</label>
           <textarea id="sub-notes" placeholder="Optional notes…"></textarea>
         </div>
+        ${this.whoFieldHtml('sub-person', undefined, 'margin-bottom:16px')}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Add Subscription</button>
@@ -289,7 +332,8 @@ const subscriptionsModule = {
       billing_cycle: document.getElementById('sub-cycle').value,
       next_due_date: document.getElementById('sub-due').value,
       category: document.getElementById('sub-category').value || null,
-      notes: document.getElementById('sub-notes').value || null
+      notes: document.getElementById('sub-notes').value || null,
+      person_id: this.readWho('sub-person', myPersonId())
     };
     try {
       await api('/api/subscriptions', { method: 'POST', body });
@@ -344,6 +388,7 @@ const subscriptionsModule = {
           <label>Notes</label>
           <textarea id="sub-notes">${escHtml(s.notes || '')}</textarea>
         </div>
+        ${this.whoFieldHtml('sub-person', s.person_id ?? null, 'margin-bottom:16px')}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Changes</button>
@@ -363,6 +408,9 @@ const subscriptionsModule = {
       category: document.getElementById('sub-category').value || null,
       notes: document.getElementById('sub-notes').value || null
     };
+    // Only change whose it is when the field was shown (one-person households keep it as-is).
+    const who = readPersonSelect('sub-person');
+    if (who !== undefined) body.person_id = who;
     try {
       await api(`/api/subscriptions/${id}`, { method: 'PUT', body });
       closeModal();

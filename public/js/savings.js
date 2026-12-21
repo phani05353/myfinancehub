@@ -4,6 +4,7 @@
 // bar, pace line) are exposed on the module so the dashboard card can reuse them.
 const savingsModule = {
   async init() {
+    await loadPeople().catch(() => []);
     document.getElementById('view').innerHTML = `
       <div class="dash-card-head" style="margin-bottom:20px;flex-wrap:wrap;gap:12px">
         <h1 style="margin-bottom:0;flex:1">🎯 Savings Goals</h1>
@@ -71,13 +72,20 @@ const savingsModule = {
     const totalTarget = goals.reduce((s, g) => s + Number(g.target_amount || 0), 0);
     const reachedCount = goals.filter(g => g.saved_amount >= g.target_amount).length;
     const pct = totalTarget > 0 ? (totalSaved / totalTarget) * 100 : 0;
+    const focus = this.focusPerson();
+    const focusSaved = focus === undefined ? 0
+      : goals.reduce((s, g) => s + this.personAmount(g, focus), 0);
+    const focusBadge = focus === undefined ? '' : `
+          <span class="kpi-badge kpi-badge--muted" style="display:inline-flex;align-items:center;gap:5px;margin-left:4px">
+            <span class="person-dot" style="--pc:${personColor(focus)}"></span>${escHtml(personName(focus))}: ${fmtCur(focusSaved)}
+          </span>`;
 
     return `
       <div class="kpi-grid" style="margin-bottom:20px">
         <div class="kpi-card kpi-card--feature">
           <div class="kpi-label">Total saved</div>
           <div class="kpi-value">${fmtCur(totalSaved)}</div>
-          <span class="kpi-badge kpi-badge--muted">${pct.toFixed(0)}% of ${fmtCur(totalTarget)}</span>
+          <span class="kpi-badge kpi-badge--muted">${pct.toFixed(0)}% of ${fmtCur(totalTarget)}</span>${focusBadge}
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Active goals</div>
@@ -90,6 +98,78 @@ const savingsModule = {
           <span class="kpi-badge kpi-badge--muted">${goals.length ? Math.round((reachedCount / goals.length) * 100) : 0}% complete</span>
         </div>
       </div>`;
+  },
+
+  // The global "whose money" filter as a person id (null = Shared), or
+  // undefined when it is 'all'. Goals are household goals, so the filter
+  // never hides a goal — it only highlights that person's share.
+  focusPerson() {
+    const f = typeof getPersonFilter === 'function' ? getPersonFilter() : 'all';
+    if (!f || f === 'all') return undefined;
+    if (f === 'shared') return null;
+    const n = Number(f);
+    return Number.isFinite(n) ? n : undefined;
+  },
+
+  // Net amount one person (null = Shared) has put into a goal.
+  personAmount(g, personId) {
+    return (g.by_person || [])
+      .filter(r => (r.person_id ?? null) === personId)
+      .reduce((a, r) => a + Number(r.amount || 0), 0);
+  },
+
+  // "Who saved what" — stacked bar + legend of net contributions per person,
+  // plus a striped "Earlier" part for savings logged before people were
+  // tracked (goal.unattributed). Withdrawals are already netted per person;
+  // anyone at or below zero is left out of the bar.
+  contribHtml(g) {
+    const by = (g.by_person || []).map(r => ({ person_id: r.person_id ?? null, value: Number(r.amount || 0) }));
+    const people = new Set(by.filter(r => r.value > 0).map(r => r.person_id));
+    const earlier = Number(g.unattributed || 0);
+    const focus = this.focusPerson();
+
+    let focusLine = '';
+    if (focus !== undefined) {
+      const amt = this.personAmount(g, focus);
+      focusLine = `
+        <div style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:8px;color:var(--text-muted)">
+          <span class="person-dot" style="--pc:${personColor(focus)}"></span>
+          <span><b style="color:var(--text)">${escHtml(personName(focus))}: ${fmtCur(amt)}</b> of ${fmtCur(g.saved_amount)}</span>
+        </div>`;
+    }
+
+    if (!(isMultiPerson() || people.size > 1)) return focusLine;
+
+    const parts = by.filter(r => r.value > 0).map(r => ({
+      label: personName(r.person_id),
+      bg: personColor(r.person_id),
+      dot: personColor(r.person_id),
+      value: r.value,
+      focus: focus !== undefined && r.person_id === focus,
+    }));
+    if (earlier > 0) parts.push({
+      label: 'Earlier (untracked)',
+      bg: 'repeating-linear-gradient(45deg, var(--border-strong) 0 3px, var(--surface2) 3px 6px)',
+      dot: 'var(--border-strong)',
+      value: earlier,
+      earlier: true,
+    });
+    parts.sort((a, b) => (a.earlier === true) - (b.earlier === true) || b.value - a.value);
+    const total = parts.reduce((a, p) => a + p.value, 0);
+    if (!total) return focusLine;
+
+    const pctOf = v => (v / total * 100);
+    const segs = parts.map(p =>
+      `<span class="split-seg" style="width:${pctOf(p.value).toFixed(2)}%;background:${p.bg}" title="${escHtml(p.label)}: ${fmtCur(p.value)} (${pctOf(p.value).toFixed(0)}%)"></span>`).join('');
+    const legend = parts.map(p =>
+      `<span class="person-legend-i"${p.focus ? ' style="color:var(--text);font-weight:600"' : ''}><span class="person-dot" style="--pc:${p.dot}"></span>${escHtml(p.label)} <b>${fmtCur(p.value)}</b> <span class="person-legend-pct">${pctOf(p.value).toFixed(0)}%</span></span>`).join('');
+
+    return `
+      <div style="margin-top:10px">
+        <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:5px">Who saved</div>
+        <div class="split-bar" style="height:6px">${segs}</div>
+        <div class="person-legend">${legend}</div>
+      </div>${focusLine}`;
   },
 
   // One goal rendered as a Maple cat-bar progress row.
@@ -136,6 +216,7 @@ const savingsModule = {
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-top:7px">
             ${paceLine}
           </div>
+          ${this.contribHtml(g)}
           ${g.notes ? `<div style="margin-top:8px;font-size:12px;color:var(--text-muted);white-space:pre-wrap">${escHtml(g.notes)}</div>` : ''}
         </div>
       </div>
@@ -260,8 +341,14 @@ const savingsModule = {
         <div class="form-group" style="margin-bottom:20px">
           <label>Amount *</label>
           <input type="number" id="contribute-amount" step="0.01" placeholder="e.g. 100.00" required autofocus>
-          <p style="font-size:11px;color:var(--text-muted);margin-top:6px">Use a negative amount to correct an over-entry.</p>
+          <p style="font-size:11px;color:var(--text-muted);margin-top:6px">Use a negative amount to withdraw or correct an over-entry.</p>
         </div>
+        ${isMultiPerson() ? `
+        <div class="form-group" style="margin-bottom:20px">
+          <label for="sg-person">Who</label>
+          ${personSelectHtml('sg-person', undefined)}
+          <p style="font-size:11px;color:var(--text-muted);margin-top:6px">Whose money went in (or came out).</p>
+        </div>` : ''}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Add</button>
@@ -274,8 +361,12 @@ const savingsModule = {
   async submitContribution(id) {
     const amount = document.getElementById('contribute-amount').value;
     if (!amount || parseFloat(amount) === 0) { toast('Enter a non-zero amount', 'error'); return; }
+    const body = { amount };
+    // undefined (one-person household, no field) → server defaults to me.
+    const person_id = readPersonSelect('sg-person');
+    if (person_id !== undefined) body.person_id = person_id;
     try {
-      const { reached } = await api(`/api/savings-goals/${id}/contribute`, { method: 'POST', body: { amount } });
+      const { reached } = await api(`/api/savings-goals/${id}/contribute`, { method: 'POST', body });
       closeModal();
       toast(reached ? '🎉 Goal reached!' : 'Contribution added');
       await this.load();

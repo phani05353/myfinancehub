@@ -22,7 +22,10 @@ const SQL_FORBIDDEN = [
 // crafted question could exfiltrate those secrets/PII. The prompt's "only these
 // tables" hint is NOT a security boundary — this is. (Default-deny.)
 const ALLOWED_TABLES = new Set([
-  'transactions', 'budgets', 'subscriptions', 'reminders', 'categories'
+  'transactions', 'budgets', 'subscriptions', 'reminders', 'categories',
+  // Household members (names + colour only; the login link is never selected
+  // into the prompt and holds no secret) and who saved what toward goals.
+  'people', 'savings_contributions'
 ]);
 
 // Identifiers that must NEVER be referenced, matched anywhere as a backstop in

@@ -149,10 +149,15 @@ async function monthEndCloseWorkflow() {
   const topPart = s.topCategory
     ? ` · top: ${s.topCategory} $${s.topCategoryTotal.toFixed(0)}`
     : '';
+  // Household split, once more than one person is in the month.
+  const earners = (s.byPerson || []).filter(p => p.income > 0);
+  const splitLine = (s.byPerson || []).length > 1 && earners.length
+    ? `\nIncome: ${earners.map(p => `${p.name} $${p.income.toFixed(0)}`).join(' · ')}`
+    : '';
 
   return acts.sendPush({
     title: `📅 ${s.monthLabel} closed`,
-    body: `Spent $${s.spent.toFixed(0)} · income $${s.income.toFixed(0)} · net ${netSign}$${Math.abs(s.net).toFixed(0)}${topPart}`,
+    body: `Spent $${s.spent.toFixed(0)} · income $${s.income.toFixed(0)} · net ${netSign}$${Math.abs(s.net).toFixed(0)}${topPart}${splitLine}`,
     tag: `month-close-${s.month}`,
     data: { route: '#/dashboard' }
   });
@@ -181,7 +186,7 @@ async function sendPushWorkflow({ excludeEndpoint, payload }) {
 // (falling back to OCR text), creates a transaction flagged needs_review, and
 // pushes a "done" notification. On extraction failure, pushes a manual-entry
 // prompt and fails the workflow (visible in the Temporal UI).
-async function receiptIngestWorkflow({ receiptFile, excludeEndpoint, actorName }) {
+async function receiptIngestWorkflow({ receiptFile, excludeEndpoint, actorName, personId = null }) {
   let extracted;
   try {
     extracted = await llmActs.extractReceiptWithLLM({ receiptFile });
@@ -195,7 +200,7 @@ async function receiptIngestWorkflow({ receiptFile, excludeEndpoint, actorName }
     throw err;
   }
 
-  const tx = await acts.createTransactionFromReceipt({ extracted, receiptFile });
+  const tx = await acts.createTransactionFromReceipt({ extracted, receiptFile, personId });
 
   return acts.sendPush({
     title: '🧾 Receipt added — tap to review',
