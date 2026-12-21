@@ -12,7 +12,7 @@ Every transaction, subscription, bill and savings contribution belongs to a **pe
 - **Assigning** — new entries default to whoever is signed in; every form has a *Whose* picker; **rules** can *Assign to person* (e.g. payee contains "Clinic" → Sam); CSV import takes a *whose statement* choice or a `Person` column; scanned receipts go to the uploader; export includes `Person`.
 - **Logins** — an admin/member signing in through Authentik gets a person automatically (or is linked to one with the same name). Viewers don't.
 - **Ask** understands people ("Income by person per month this year").
-- **Upgrading** — on first boot every existing entry is given to the first admin (the only earner until then), except income from another person's saved paycheck, which goes to them.
+- **Upgrading** — on first boot every existing entry is given to the first admin (the only earner until then). Re-assign anything that was someone else's from its Edit → Whose.
 
 ### Dashboard
 Analytics-first home page with a Monarch Money-style layout — pill navigation on desktop, bottom nav on mobile.
