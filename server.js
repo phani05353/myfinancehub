@@ -2855,17 +2855,12 @@ function migratePeople() {
     db.prepare("SELECT id FROM users WHERE role IN ('admin', 'member') ORDER BY role = 'admin' DESC, id")
       .all().forEach(u => ensurePersonForUser(u.id));
     const owner = ownerPersonId();
-    const paychecks = loadPaychecks();
+    loadPaychecks(); // convert PR #67's free-text earners to people
     if (owner) {
-      const give = db.prepare(
-        'UPDATE transactions SET person_id = ? WHERE person_id IS NULL AND amount > 0 AND lower(payee) = lower(?)'
-      );
-      // Someone else's paycheck payee → their income. A payee the owner is also
-      // paid by (same employer) stays the owner's: history can't tell them apart.
-      const ownerPayees = new Set(paychecks.filter(p => p.person_id === owner).map(p => p.payee.toLowerCase()));
-      for (const p of paychecks) {
-        if (p.person_id !== owner && !ownerPayees.has(p.payee.toLowerCase())) give.run(p.person_id, p.payee);
-      }
+      // Everything logged before the household existed is the owner's. History is
+      // NOT re-assigned by paycheck payee: payees are often generic ("Income"),
+      // and doing so once handed a year of the owner's pay to the spouse whose
+      // first paycheck used the same payee (see repairPeopleV2).
       for (const t of ['transactions', 'subscriptions', 'reminders']) {
         db.prepare(`UPDATE ${t} SET person_id = ? WHERE person_id IS NULL`).run(owner);
       }
@@ -2875,13 +2870,52 @@ function migratePeople() {
         WHERE saved_amount > 0 AND id NOT IN (SELECT goal_id FROM savings_contributions)
       `).run(owner);
     }
-    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('people_v1', ?)")
-      .run(new Date().toISOString());
+    const now = new Date().toISOString();
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('people_v1', ?)").run(now);
+    // A fresh set-up never ran the old payee step, so there is nothing to repair.
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('people_v2', ?)").run(now);
   })();
   const n = db.prepare('SELECT COUNT(*) AS c FROM people').get().c;
   console.log(`[people] household set up: ${n} person(s); existing entries assigned`);
 }
+
+// One-time repair for databases set up by the first household release (#68).
+// It moved pre-household income to whoever had a saved paycheck with that payee;
+// with a generic payee ("Income") that gave all of the owner's past pay to the
+// other earner. Income from before set-up that is not the owner's goes back to
+// the owner, except each person's newest such entry: in the household this
+// shipped to, that was the other earner's first paycheck, logged just before
+// the upgrade (confirmed by the owner). Entries added after set-up are untouched.
+function repairPeopleV2() {
+  if (db.prepare("SELECT 1 FROM app_settings WHERE key = 'people_v2'").get()) return;
+  const setUp = db.prepare("SELECT value FROM app_settings WHERE key = 'people_v1'").get()?.value;
+  const owner = setUp ? ownerPersonId() : null;
+  const when = setUp ? new Date(setUp) : null;
+  let moved = 0;
+  db.transaction(() => {
+    if (owner && when && !isNaN(when)) {
+      // transactions.created_at is SQLite datetime('now'): 'YYYY-MM-DD HH:MM:SS' UTC.
+      const cutoff = when.toISOString().replace('T', ' ').slice(0, 19);
+      const pre = "person_id = ? AND amount > 0 AND (created_at IS NULL OR created_at <= ?)";
+      const others = db.prepare(
+        `SELECT DISTINCT person_id FROM transactions
+          WHERE person_id IS NOT NULL AND person_id != ? AND amount > 0 AND (created_at IS NULL OR created_at <= ?)`
+      ).all(owner, cutoff).map(r => r.person_id);
+      for (const pid of others) {
+        const keep = db.prepare(
+          `SELECT id FROM transactions WHERE ${pre} ORDER BY created_at DESC, id DESC LIMIT 1`
+        ).get(pid, cutoff).id;
+        moved += db.prepare(`UPDATE transactions SET person_id = ? WHERE ${pre} AND id != ?`)
+          .run(owner, pid, cutoff, keep).changes;
+      }
+    }
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('people_v2', ?)")
+      .run(new Date().toISOString());
+  })();
+  console.log(`[people] repair v2: ${moved} past income entr${moved === 1 ? 'y' : 'ies'} returned to the owner`);
+}
 migratePeople();
+repairPeopleV2();
 
 // ─── STARTUP ──────────────────────────────────────────────────────────────────
 
