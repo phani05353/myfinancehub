@@ -3,6 +3,7 @@ const budgetModule = {
 
   async init() {
     this.currentMonth = new Date().toISOString().slice(0, 7);
+    await loadPeople().catch(() => []);
     document.getElementById('view').innerHTML = `
       <div class="budget-title-row" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px">
         <h1 style="margin-bottom:0;flex:1">💰 Budget</h1>
@@ -12,10 +13,36 @@ const budgetModule = {
           <button class="btn btn-primary" onclick="budgetModule.openAddModal()">+ Set Budget</button>
         </div>
       </div>
+      <div id="budget-person-filter"></div>
       <div id="budget-summary"></div>
       <div id="budget-grid"></div>
     `;
+    this.renderFilter();
     await this.load();
+  },
+
+  // Person filter chips: re-render just the chips + data (keeps the chosen month).
+  renderFilter() {
+    const el = document.getElementById('budget-person-filter');
+    if (!el) return;
+    const bar = personFilterBar();
+    const f = getPersonFilter();
+    el.innerHTML = bar ? `${bar}${f !== 'all' ? `<p style="margin:-8px 0 14px;font-size:12px;color:var(--text-muted)">Budgets are household-wide — showing ${f === 'shared' ? 'the ' : ''}<b style="color:var(--text)">${escHtml(this.shareLabel())}</b> of each budget.</p>` : ''}` : '';
+    bindPersonFilter(() => { this.renderFilter(); this.load(); });
+  },
+
+  // True when a person/Shared filter is active (multi-person households only).
+  filtered() { return isMultiPerson() && getPersonFilter() !== 'all'; },
+
+  // "Sam's share" / "the Shared share".
+  shareLabel() {
+    const f = getPersonFilter();
+    return f === 'shared' ? 'Shared share' : `${personFilterLabel()}'s share`;
+  },
+
+  // Whole-household spend for a status row (by_person always covers the category).
+  householdSpent(b) {
+    return Array.isArray(b.by_person) ? b.by_person.reduce((a, x) => a + (x.spent || 0), 0) : b.spent;
   },
 
   async changeMonth(month) {
@@ -25,7 +52,7 @@ const budgetModule = {
 
   async load() {
     const [status, categories] = await Promise.all([
-      api(`/api/budgets/status?month=${this.currentMonth}`),
+      api(`/api/budgets/status?month=${this.currentMonth}${personQS('&')}`),
       api('/api/categories')
     ]);
     this.renderSummary(status);
@@ -37,10 +64,23 @@ const budgetModule = {
       document.getElementById('budget-summary').innerHTML = '';
       return;
     }
+    const filtered    = this.filtered();
     const totalBudget = status.reduce((s, b) => s + b.budget, 0);
     const totalSpent  = status.reduce((s, b) => s + b.spent,  0);
-    const remaining   = totalBudget - totalSpent;
-    const overCount   = status.filter(b => b.spent > b.budget).length;
+    const houseSpent  = status.reduce((s, b) => s + this.householdSpent(b), 0);
+    // Remaining / over-limit are about the household budget, whoever is filtered.
+    const remaining   = totalBudget - (filtered ? houseSpent : totalSpent);
+    const overCount   = status.filter(b => (filtered ? this.householdSpent(b) : b.spent) > b.budget).length;
+    const spentLabel  = filtered ? (getPersonFilter() === 'shared' ? 'Shared Spent' : `${personFilterLabel()}'s Spend`) : 'Total Spent';
+    // Household split of everything spent against budgets (always the whole household).
+    const byPerson = new Map();
+    status.forEach(b => (b.by_person || []).forEach(x => {
+      const k = x.person_id ?? null;
+      byPerson.set(k, (byPerson.get(k) || 0) + (x.spent || 0));
+    }));
+    const splitHtml = isMultiPerson()
+      ? splitBarHtml([...byPerson].map(([person_id, value]) => ({ person_id, value })), { height: 8 })
+      : '';
     const overallPct  = totalBudget > 0 ? Math.min(100, totalSpent / totalBudget * 100) : 0;
     const barColor    = overallPct > 100 ? 'var(--danger)' : overallPct >= 100 ? 'var(--warning)' : overallPct >= 80 ? 'var(--warning)' : 'var(--success)';
 
@@ -52,12 +92,12 @@ const budgetModule = {
           <span class="kpi-badge kpi-badge--muted">${status.length} categories</span>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Total Spent</div>
+          <div class="kpi-label">${escHtml(spentLabel)}</div>
           <div class="kpi-value" style="color:${totalSpent > totalBudget ? 'var(--danger)' : 'var(--text)'}">${fmtCur(totalSpent)}</div>
           <span class="kpi-badge ${totalSpent > totalBudget ? 'kpi-badge--danger' : 'kpi-badge--muted'}">${overallPct.toFixed(1)}% of budget</span>
         </div>
         <div class="kpi-card kpi-card--feature">
-          <div class="kpi-label">${remaining >= 0 ? 'Remaining' : 'Over Budget'}</div>
+          <div class="kpi-label">${filtered ? 'Household ' : ''}${remaining >= 0 ? 'Remaining' : 'Over Budget'}</div>
           <div class="kpi-value" style="color:${remaining >= 0 ? 'var(--success)' : 'var(--danger)'}">${fmtCur(Math.abs(remaining))}</div>
           <span class="kpi-badge ${overCount > 0 ? 'kpi-badge--danger' : 'kpi-badge--muted'}">${overCount > 0 ? `${overCount} category${overCount > 1 ? 's' : ''} over limit` : 'All within budget'}</span>
         </div>
@@ -65,7 +105,7 @@ const budgetModule = {
       <div class="card" style="margin-bottom:20px;padding:16px 18px">
         <div class="cat-bar-row">
           <div class="cat-bar-head">
-            <span>Overall Budget Usage</span>
+            <span>${filtered ? `Overall Budget Usage · ${escHtml(this.shareLabel())}` : 'Overall Budget Usage'}</span>
             <span class="cat-bar-amt" style="color:${barColor};font-weight:700">${overallPct.toFixed(1)}%</span>
           </div>
           <div class="cat-bar-track">
@@ -76,6 +116,14 @@ const budgetModule = {
             <span>Budget ${fmtCur(totalBudget)}</span>
           </div>
         </div>
+        ${splitHtml ? `
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:8px;font-size:12px;color:var(--text-muted)">
+            <span style="font-weight:600;color:var(--text)">Who spent it</span>
+            <span>Household ${fmtCur(houseSpent)}</span>
+          </div>
+          ${splitHtml}
+        </div>` : ''}
       </div>
     `;
   },
@@ -118,9 +166,17 @@ const budgetModule = {
     const barPct    = Math.min(100, pct);
     const barColor  = pct > 100 ? 'var(--danger)' : pct >= 100 ? 'var(--warning)' : pct >= 80 ? 'var(--warning)' : 'var(--success)';
     const pctLabel  = pct.toFixed(1) + '%';
+    const filtered  = this.filtered();
+    const house     = this.householdSpent(b);
+    const houseLeft = b.budget - house;
+    // Thin "who spent it" bar under the progress bar (whole household, always).
+    const split = isMultiPerson()
+      ? splitBarHtml((b.by_person || []).map(x => ({ person_id: x.person_id, value: x.spent })), { height: 6 })
+      : '';
 
     const catJs = escHtml(b.category).replace(/'/g, "\\'");
-    const attn = over ? ' over' : pct >= 80 ? ' warn' : '';
+    const attnPct = filtered && b.budget > 0 ? house / b.budget * 100 : pct;
+    const attn = attnPct > 100 ? ' over' : attnPct >= 80 ? ' warn' : '';
     return `
       <div class="cat-bar-row${attn}">
         <div class="cat-bar-head">
@@ -136,11 +192,15 @@ const budgetModule = {
           <div class="cat-bar-fill" style="width:${barPct.toFixed(1)}%;background:${barColor}"></div>
         </div>
 
-        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-top:7px">
-          <span style="color:${over ? 'var(--danger)' : 'var(--text-muted)'};font-weight:600">
-            ${over
-              ? `⚠ ${fmtCur(Math.abs(remaining))} over budget`
-              : `${fmtCur(remaining)} remaining`}
+        ${split ? `<div class="budget-split" style="margin-top:6px;font-size:11px">${split}</div>` : ''}
+
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-top:7px">
+          <span style="color:${(filtered ? houseLeft < 0 : over) ? 'var(--danger)' : 'var(--text-muted)'};font-weight:600">
+            ${filtered
+              ? `${escHtml(this.shareLabel())} · household ${houseLeft < 0 ? `⚠ ${fmtCur(Math.abs(houseLeft))} over` : `${fmtCur(houseLeft)} left`}`
+              : over
+                ? `⚠ ${fmtCur(Math.abs(remaining))} over budget`
+                : `${fmtCur(remaining)} remaining`}
           </span>
           <span class="badge ${pct > 100 ? 'badge-red' : pct >= 80 ? 'badge-yellow' : 'badge-green'}">${pctLabel}</span>
         </div>
@@ -222,12 +282,12 @@ const budgetModule = {
 
     openModal(`
       <h2 style="margin-bottom:2px">${escHtml(category)}</h2>
-      <p style="color:var(--text-muted);font-size:13px;margin-bottom:16px">${label}</p>
+      <p style="color:var(--text-muted);font-size:13px;margin-bottom:16px">${label}${this.filtered() ? ` · ${escHtml(personFilterLabel())} only` : ''}</p>
       <div id="budget-tx-list" style="color:var(--text-muted)">Loading…</div>
     `);
 
     try {
-      const { rows } = await api(`/api/transactions?category=${encodeURIComponent(category)}&month=${month}&limit=100`);
+      const { rows } = await api(`/api/transactions?category=${encodeURIComponent(category)}&month=${month}&limit=100${personQS('&')}`);
 
       if (!rows || rows.length === 0) {
         document.getElementById('budget-tx-list').innerHTML =
@@ -236,6 +296,7 @@ const budgetModule = {
       }
 
       const total = rows.reduce((s, t) => s + t.amount, 0);
+      const multi = isMultiPerson();
       document.getElementById('budget-tx-list').innerHTML = `
         <div class="table-wrap">
           <table>
@@ -243,6 +304,7 @@ const budgetModule = {
               <tr>
                 <th>Date</th>
                 <th>Payee</th>
+                ${multi ? '<th>Who</th>' : ''}
                 <th style="text-align:right">Amount</th>
                 <th>Notes</th>
               </tr>
@@ -252,6 +314,7 @@ const budgetModule = {
                 <tr>
                   <td style="white-space:nowrap;color:var(--text-muted)">${fmtDate(t.date)}</td>
                   <td>${escHtml(t.payee)}</td>
+                  ${multi ? `<td>${personBadge(t.person_id)}</td>` : ''}
                   <td style="text-align:right">${fmt(t.amount)}</td>
                   <td style="color:var(--text-muted);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(t.notes || '')}</td>
                 </tr>
@@ -259,7 +322,7 @@ const budgetModule = {
             </tbody>
             <tfoot>
               <tr style="border-top:2px solid var(--border)">
-                <td colspan="2" style="font-weight:600;padding-top:8px">Total spent</td>
+                <td colspan="${multi ? 3 : 2}" style="font-weight:600;padding-top:8px">Total spent</td>
                 <td style="text-align:right;font-weight:700;padding-top:8px">${fmtCur(Math.abs(total))}</td>
                 <td></td>
               </tr>

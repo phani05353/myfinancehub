@@ -1272,6 +1272,15 @@ tr.due-soon td:first-child { color: var(--warning); }
   justify-content: flex-end;
 }
 
+/* Narrow screens: a row with 3+ buttons (e.g. a due subscription: Paid, Edit,
+   Pause, Del) squeezed its title to "Ne…". Drop the buttons onto their own
+   line under the row; the amount stays beside the title. */
+@media (max-width: 600px) {
+  .list-row:has(.list-row-actions > :nth-child(3)) { flex-wrap: wrap; }
+  .list-row:has(.list-row-actions > :nth-child(3)) .list-row-trail { display: contents; }
+  .list-row:has(.list-row-actions > :nth-child(3)) .list-row-actions { flex-basis: 100%; }
+}
+
 /* ── PAYEE LOGOS ── */
 .payee-cell {
   display: flex;
@@ -2955,3 +2964,35 @@ tr.due-soon td:first-child { color: var(--warning); }
 .cat-grid .cat-bar-row { border-left: 3px solid transparent; padding-left: 12px; }
 .cat-grid .cat-bar-row.over { border-left-color: var(--danger); }
 .cat-grid .cat-bar-row.warn { border-left-color: var(--warning); }
+
+/* ── Household people (shared) ─────────────────────────────────────────────
+   --pc is the person's colour, set inline from safeColor(). */
+.person-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--pc, #9b938a); flex: none; }
+.person-badge {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 140px;
+  padding: 2px 8px 2px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--pc, #9b938a) 16%, transparent);
+  color: var(--text); font-size: 11px; font-weight: 600; line-height: 1.5;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
+}
+.person-filter { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+.person-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 14px;
+  background: var(--surface2); color: var(--text-muted);
+  border: 1px solid var(--border-strong); border-radius: 999px;
+  font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.15s;
+  -webkit-tap-highlight-color: transparent;
+}
+.person-chip:hover { color: var(--text); }
+.person-chip.active {
+  color: var(--text); border-color: var(--pc, var(--accent));
+  background: color-mix(in srgb, var(--pc, var(--accent)) 20%, transparent);
+}
+.person-chip:focus-visible, .paycheck-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.split-bar { display: flex; width: 100%; border-radius: 999px; overflow: hidden; background: var(--surface2); gap: 2px; }
+.split-seg { display: block; height: 100%; min-width: 3px; }
+.person-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 12px; color: var(--text-muted); }
+.person-legend-i { display: inline-flex; align-items: center; gap: 6px; }
+.person-legend-i b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.person-legend-pct { opacity: 0.8; }
+.person-select { width: 100%; }

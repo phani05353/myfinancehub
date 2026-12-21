@@ -17,8 +17,11 @@ const askModule = {
 
     // Keep these in step with NLQUERY_SCHEMA_DOC in server.js — every chip must be
     // answerable from the tables the model is actually shown (transactions,
-    // budgets, subscriptions, reminders, categories).
+    // people, budgets, subscriptions, reminders, categories, savings_contributions).
     const examples = [
+      'Income by person per month this year',
+      'Who spent the most on dining this month?',
+      'How much shared spending was there last month?',
       'How much did I spend on groceries in the last 3 months?',
       'Top 5 spending categories this year',
       'Total spending per month over the last 6 months',

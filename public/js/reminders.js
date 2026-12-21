@@ -1,13 +1,38 @@
 const remindersModule = {
   async init() {
+    await loadPeople().catch(() => []);
     await this.render();
   },
 
+  // GET /api/reminders has no ?person= filter, so apply the global
+  // "whose money" filter client-side on person_id.
+  matchesPerson(r) {
+    const f = getPersonFilter();
+    if (f === 'all' || !isMultiPerson()) return true;
+    if (f === 'shared') return r.person_id == null;
+    return r.person_id != null && Number(r.person_id) === Number(f);
+  },
+
+  // "Who pays" form field — only shown when the household has more than one person.
+  personFieldHtml(selected) {
+    if (!isMultiPerson()) return '';
+    return `
+        <div class="form-group" style="margin-bottom:16px">
+          <label for="rem-person">Who pays</label>
+          ${personSelectHtml('rem-person', selected)}
+        </div>`;
+  },
+
   async render() {
-    const [upcoming, paid] = await Promise.all([
+    const [allUpcoming, allPaid] = await Promise.all([
       api('/api/reminders?paid=0'),
       api('/api/reminders?paid=1')
     ]);
+    const multi = isMultiPerson();
+    const filter = getPersonFilter();
+    const filtered = multi && filter !== 'all';
+    const upcoming = allUpcoming.filter(r => this.matchesPerson(r));
+    const paid = allPaid.filter(r => this.matchesPerson(r));
 
     const today = new Date().toISOString().slice(0, 10);
     const overdue = upcoming.filter(r => r.due_date < today);
@@ -18,14 +43,35 @@ const remindersModule = {
     const upcomingTotal = sumAmt(upcoming);
     const overdueTotal = sumAmt(overdue);
 
+    // Who pays the upcoming bills — one part per person (+ Shared).
+    let splitCard = '';
+    if (multi && !filtered && upcomingTotal > 0) {
+      const byPerson = new Map();
+      for (const r of upcoming) {
+        const k = r.person_id == null ? null : Number(r.person_id);
+        byPerson.set(k, (byPerson.get(k) || 0) + Math.abs(r.amount || 0));
+      }
+      const parts = [...byPerson].map(([person_id, value]) => ({ person_id, value }));
+      splitCard = `
+      <div class="card" style="margin-bottom:20px">
+        <div class="dash-card-head" style="margin-bottom:10px">
+          <h2 style="margin:0">Upcoming by who pays</h2>
+          <span style="color:var(--text-muted);font-size:13px">${fmtCur(upcomingTotal)}</span>
+        </div>
+        ${splitBarHtml(parts, { height: 10 })}
+      </div>`;
+    }
+    const forWhom = filtered ? ` <span style="color:var(--text-muted);font-weight:400;font-size:0.6em">· ${escHtml(personFilterLabel())}</span>` : '';
+
     document.getElementById('view').innerHTML = `
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px">
-        <h1 style="margin-bottom:0;flex:1">Bill Reminders</h1>
+        <h1 style="margin-bottom:0;flex:1">Bill Reminders${forWhom}</h1>
         <div style="display:flex;gap:8px;flex-shrink:0">
           <button class="btn btn-ghost" onclick="remindersModule.openDetectModal()">⟳ Detect</button>
           <button class="btn btn-primary" onclick="remindersModule.openAddModal()">+ Add</button>
         </div>
       </div>
+      ${multi ? `<div style="margin:-8px 0 20px">${personFilterBar()}</div>` : ''}
 
       <div class="stats-grid" style="margin-bottom:24px">
         <div class="stat-card">
@@ -49,6 +95,7 @@ const remindersModule = {
           <div class="sublabel">recorded</div>
         </div>
       </div>
+      ${splitCard}
 
       ${overdue.length > 0 ? `
       <div class="card" style="margin-bottom:20px">
@@ -65,7 +112,7 @@ const remindersModule = {
       <div class="card" style="margin-bottom:20px">
         <div class="dash-card-head"><h2 style="margin:0">Upcoming Bills</h2></div>
         ${later.length === 0 && overdue.length === 0 && dueSoon.length === 0
-          ? `<div class="empty-state" style="padding:32px"><div class="empty-icon">✅</div><p>No upcoming bills</p></div>`
+          ? `<div class="empty-state" style="padding:32px"><div class="empty-icon">✅</div><p>No upcoming bills${filtered ? ` for ${escHtml(personFilterLabel())}` : ''}</p></div>`
           : this.renderTable(later, true)}
       </div>
 
@@ -78,6 +125,7 @@ const remindersModule = {
         </details>
       </div>
     `;
+    if (multi) bindPersonFilter(() => this.render());
   },
 
   // Friendly Maple-style due label (Due today / in N days / Nd overdue)
@@ -111,7 +159,7 @@ const remindersModule = {
           ${payeeLogoHtml(r.title, -1)}
           <div class="list-row-main">
             <div class="list-row-title">${escHtml(r.title)} ${recurBadge}</div>
-            <div class="list-row-sub" style="${subCls}">${subText}${r.notes ? ` · <span style="color:var(--text-muted)">${escHtml(r.notes)}</span>` : ''}</div>
+            <div class="list-row-sub" style="${subCls}">${isMultiPerson() ? personBadge(r.person_id) + ' ' : ''}${subText}${r.notes ? ` · <span style="color:var(--text-muted)">${escHtml(r.notes)}</span>` : ''}</div>
           </div>
           <div class="list-row-trail">
             <div class="list-row-amount">${r.amount ? fmt(-Math.abs(r.amount)) : '—'}</div>
@@ -198,6 +246,11 @@ const remindersModule = {
             </div>
           `).join('')}
         </div>
+        ${isMultiPerson() ? `
+        <div class="form-group" style="margin-bottom:16px">
+          <label for="dr-person">Who pays these bills</label>
+          ${personSelectHtml('dr-person', null)}
+        </div>` : ''}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Create Selected (${suggestions.length})</button>
@@ -208,6 +261,7 @@ const remindersModule = {
     document.getElementById('detect-rem-form').onsubmit = async e => {
       e.preventDefault();
       let added = 0;
+      const detectPerson = readPersonSelect('dr-person'); // undefined (one-person) → omitted → Shared
       for (let i = 0; i < suggestions.length; i++) {
         const checked = document.getElementById(`dr-check-${i}`)?.checked;
         if (!checked) continue;
@@ -221,7 +275,8 @@ const remindersModule = {
               amount: parseFloat(document.getElementById(`dr-amt-${i}`).value),
               category: suggestions[i].category || null,
               recurring: recurring ? 1 : 0,
-              recur_days: recurring ? 30 : null
+              recur_days: recurring ? 30 : null,
+              ...(detectPerson !== undefined ? { person_id: detectPerson } : {})
             }
           });
           added++;
@@ -271,7 +326,7 @@ const remindersModule = {
         <div class="form-group" style="margin-bottom:16px">
           <label>Notes</label>
           <textarea id="rem-notes" placeholder="Optional notes…"></textarea>
-        </div>
+        </div>${this.personFieldHtml(undefined)}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Add Reminder</button>
@@ -295,6 +350,8 @@ const remindersModule = {
       recur_days: recurring ? parseInt(document.getElementById('rem-recur-days').value) || null : null,
       notes: document.getElementById('rem-notes').value || null
     };
+    const who = readPersonSelect('rem-person');
+    if (who !== undefined) body.person_id = who;
     try {
       await api('/api/reminders', { method: 'POST', body });
       closeModal();
@@ -343,7 +400,7 @@ const remindersModule = {
         <div class="form-group" style="margin-bottom:16px">
           <label>Notes</label>
           <textarea id="rem-notes">${escHtml(r.notes || '')}</textarea>
-        </div>
+        </div>${this.personFieldHtml(r.person_id == null ? null : Number(r.person_id))}
         <div style="display:flex;gap:10px;justify-content:flex-end">
           <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Changes</button>
@@ -367,6 +424,8 @@ const remindersModule = {
       recur_days: recurring ? parseInt(document.getElementById('rem-recur-days').value) || null : null,
       notes: document.getElementById('rem-notes').value || null
     };
+    const who = readPersonSelect('rem-person');
+    if (who !== undefined) body.person_id = who;
     try {
       await api(`/api/reminders/${id}`, { method: 'PUT', body });
       closeModal();

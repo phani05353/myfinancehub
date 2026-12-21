@@ -88,6 +88,18 @@ function monthlyReportHtml(d) {
     .map((c) => barRow(c.cat, c.total, c.pct, ACCENT))
     .join('');
 
+  // Household split: who earned and who spent (Shared = the household). Only
+  // shown once more than one person is in the month. Colours come from the DB,
+  // so only a plain hex colour reaches the style attribute.
+  const people = (d.byPerson || []);
+  const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(String(c || '')) ? c : ACCENT);
+  const splitRows = (key, total) => people.length > 1 && total > 0
+    ? people.filter((p) => p[key] > 0).sort((a, b) => b[key] - a[key])
+        .map((p) => barRow(p.name, p[key], (p[key] / total) * 100, safeColor(p.color))).join('')
+    : '';
+  const earnedRows = splitRows('income', d.income);
+  const spentByRows = splitRows('expenses', d.spent);
+
   const merchantRows = (d.topMerchants || [])
     .map(
       (m) => `
@@ -153,6 +165,16 @@ function monthlyReportHtml(d) {
       ${statTile('Spent', money0(d.spent), NEG)}
       ${statTile('Avg / day', money0(d.avgDaily), INK)}
     </tr></table>
+
+    ${earnedRows ? sectionTitle('Who earned') +
+      `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${CARD};border:1px solid ${BORDER};border-radius:12px"><tr><td style="padding:6px 18px 14px">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0">${earnedRows}</table>
+      </td></tr></table>` : ''}
+
+    ${spentByRows ? sectionTitle('Who spent') +
+      `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${CARD};border:1px solid ${BORDER};border-radius:12px"><tr><td style="padding:6px 18px 14px">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0">${spentByRows}</table>
+      </td></tr></table>` : ''}
 
     ${catRows ? sectionTitle('Top spending categories') +
       `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${CARD};border:1px solid ${BORDER};border-radius:12px"><tr><td style="padding:6px 18px 14px">

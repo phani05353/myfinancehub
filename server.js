@@ -10,6 +10,8 @@ const fs = require('fs');
 const webpush = require('web-push');
 const { createWorker } = require('tesseract.js');
 const { normalizePayee, resolvePayee, mergeLikePayees } = require('./lib/payee');
+const { SHARED_COLOR, nextColor, normalizePerson, parsePersonId, personFilter,
+        personNameForUser, matchPersonByName } = require('./lib/people');
 
 const app = express();
 // The app is reachable on two origins: the LAN host (plain HTTP) and a Tailscale
@@ -57,6 +59,13 @@ try { db.prepare('ALTER TABLE users ADD COLUMN oidc_sub TEXT').run(); } catch (_
 // OIDC only — the column was never read, just written as ''. Idempotent: the
 // DROP throws "no such column" once it's gone (and on fresh DBs), which we ignore.
 try { db.prepare('ALTER TABLE users DROP COLUMN password_hash').run(); } catch (_) {}
+// Migrate: household people. person_id = people.id, or NULL for "Shared" (the
+// household as a whole). Existing rows are assigned once by migratePeople() at
+// the bottom of this file.
+for (const t of ['transactions', 'subscriptions', 'reminders']) {
+  try { db.prepare(`ALTER TABLE ${t} ADD COLUMN person_id INTEGER REFERENCES people(id)`).run(); } catch (_) {}
+}
+db.prepare('CREATE INDEX IF NOT EXISTS idx_transactions_person ON transactions(person_id)').run();
 
 // Persist session secret in DB so it survives container restarts
 let sessionSecret = db.prepare("SELECT value FROM app_settings WHERE key = 'session_secret'").get()?.value;
@@ -178,13 +187,18 @@ function applyRules(txData) {
   ).all();
 
   let category = txData.category || null;
+  // undefined = no rule assigned a person (caller keeps its own default).
+  let person_id;
 
   for (const rule of rules) {
     if (!matchRule(rule, txData)) continue;
     if (rule.action_type === 'set_category') category = rule.action_value;
+    if (rule.action_type === 'set_person') {
+      person_id = rule.action_value === 'shared' ? null : (Number(rule.action_value) || undefined);
+    }
   }
 
-  return { category };
+  return { category, person_id };
 }
 
 function matchRule(rule, tx) {
@@ -348,6 +362,7 @@ app.get('/api/digest', (req, res) => {
 
     const range = rdb.prepare("SELECT date('now','-6 days') AS start, date('now') AS end").get();
     const spent = totals.spent, income = totals.income, net = income - spent;
+    const byPerson = splitByPerson(rdb, cur, []);
 
     res.json({
       generatedAt: new Date().toISOString(),
@@ -359,7 +374,8 @@ app.get('/api/digest', (req, res) => {
       spentPrev,
       spentDeltaPct: spentPrev > 0 ? ((spent - spentPrev) / spentPrev) * 100 : null,
       topCategories,
-      biggestExpense
+      biggestExpense,
+      byPerson
     });
   } catch (err) {
     console.error('digest endpoint failed:', err);
@@ -446,7 +462,8 @@ app.get('/api/agent/summary', (req, res) => {
         txCount: totals.txCount,
         savingsRate: income > 0 ? (net / income) * 100 : null,
         spentPrev,
-        spentDeltaPct: spentPrev > 0 ? ((spent - spentPrev) / spentPrev) * 100 : null
+        spentDeltaPct: spentPrev > 0 ? ((spent - spentPrev) / spentPrev) * 100 : null,
+        byPerson: splitByPerson(rdb, cur, [])
       });
     } else if (topic === 'categories') {
       const totalSpent = rdb.prepare(
@@ -718,6 +735,7 @@ app.get('/auth/callback', async (req, res, next) => {
     });
     delete req.session.oidc;
     const user = upsertOidcUser(tokenSet.claims());
+    try { ensurePersonForUser(user.id); } catch (e) { console.error('[people] ensure on login failed:', e.message); }
     req.session.id_token = tokenSet.id_token;   // for RP-initiated logout
     req.session.user = { id: user.id, username: user.username, role: user.role };
     res.redirect('/');
@@ -777,10 +795,13 @@ app.use(authorize);
 app.get('/api/auth/me', (req, res) => {
   if (!req.session?.user) return res.json({ username: null, role: null, display_name: null });
   const user = db.prepare('SELECT username, role, display_name FROM users WHERE id = ?').get(req.session.user.id);
+  const person = db.prepare('SELECT id, name FROM people WHERE user_id = ? AND active = 1').get(req.session.user.id);
   res.json({
     username: user?.username || null,
     role: user?.role || null,
-    display_name: user?.display_name || null
+    display_name: user?.display_name || null,
+    person_id: person?.id || null,
+    person_name: person?.name || null
   });
 });
 
@@ -925,7 +946,7 @@ function buildTxNotification(row, actorName) {
 }
 
 app.get('/api/transactions', (req, res) => {
-  const { month, year, date, payee, category, search, limit = 200, offset = 0 } = req.query;
+  const { month, year, date, payee, category, search, type, limit = 200, offset = 0 } = req.query;
 
   // Build WHERE clause once, reuse for SELECT and COUNT
   const conditions = [];
@@ -935,6 +956,10 @@ app.get('/api/transactions', (req, res) => {
   if (year)     { conditions.push("strftime('%Y', date) = ?");    whereParams.push(year);  }
   if (payee)    { conditions.push("lower(payee) LIKE ?");          whereParams.push(`%${payee.toLowerCase()}%`); }
   if (category) { conditions.push("lower(category) LIKE ?");       whereParams.push(`%${category.toLowerCase()}%`); }
+  if (type === 'income')  conditions.push('amount > 0');
+  if (type === 'expense') conditions.push('amount < 0');
+  const pf = reqPersonFilter(req);
+  if (pf) { conditions.push(pf.sql); whereParams.push(...pf.params); }
   if (search)   {
     conditions.push("(lower(payee) LIKE ? OR lower(notes) LIKE ? OR lower(category) LIKE ?)");
     const s = `%${search.toLowerCase()}%`;
@@ -955,13 +980,18 @@ app.post('/api/transactions', (req, res) => {
   if (!date || !payee || amount === undefined) {
     return res.status(400).json({ error: 'date, payee, and amount are required' });
   }
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
   const amt = parseFloat(amount);
   // Snap to the spelling already on file so "amazon" joins "Amazon".
   const cleanPayee = resolvePayee(db, payee);
   const resolved = applyRules({ payee: cleanPayee, amount: amt, notes, category });
+  // Whose is it: what the form said, else a set_person rule, else whoever logged it.
+  const personId = who.given ? who.id
+    : resolved.person_id !== undefined ? resolved.person_id : mePersonId(req);
   const result = db.prepare(
-    'INSERT INTO transactions (date, payee, category, amount, notes) VALUES (?, ?, ?, ?, ?)'
-  ).run(date, cleanPayee, resolved.category, amt, notes || null);
+    'INSERT INTO transactions (date, payee, category, amount, notes, person_id) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(date, cleanPayee, resolved.category, amt, notes || null, personId);
   const row = db.prepare('SELECT * FROM transactions WHERE id = ?').get(result.lastInsertRowid);
 
   // Notify other devices in the household (excluding the originator).
@@ -1003,10 +1033,12 @@ app.put('/api/transactions/:id', (req, res) => {
   const { date, payee, category, amount, notes } = req.body;
   const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'Not found' });
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
 
   db.prepare(`
     UPDATE transactions SET
-      date = ?, payee = ?, category = ?, amount = ?, notes = ?,
+      date = ?, payee = ?, category = ?, amount = ?, notes = ?, person_id = ?,
       updated_at = datetime('now')
     WHERE id = ?
   `).run(
@@ -1015,6 +1047,7 @@ app.put('/api/transactions/:id', (req, res) => {
     category !== undefined ? category : existing.category,
     amount !== undefined ? parseFloat(amount) : existing.amount,
     notes !== undefined ? notes : existing.notes,
+    who.given ? who.id : existing.person_id,
     req.params.id
   );
   // An edit is the one place a human deliberately re-spells a payee, so let the
@@ -1044,8 +1077,11 @@ app.post('/api/transactions/:id/confirm', (req, res) => {
 
 app.get('/api/transactions/summary', (req, res) => {
   const { month } = req.query;
-  const where = month ? 'WHERE strftime(\'%Y-%m\', date) = ?' : '';
-  const params = month ? [month] : [];
+  const conds = [], params = [];
+  if (month) { conds.push("strftime('%Y-%m', date) = ?"); params.push(month); }
+  const base = conds.join(' AND ') || '1';
+  const pf = reqPersonFilter(req);
+  const where = 'WHERE ' + base + (pf ? ` AND ${pf.sql}` : '');
 
   const row = db.prepare(`
     SELECT
@@ -1053,12 +1089,15 @@ app.get('/api/transactions/summary', (req, res) => {
       SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END) as expenses,
       SUM(amount) as net
     FROM transactions ${where}
-  `).get(...params);
+  `).get(...params, ...(pf ? pf.params : []));
 
   res.json({
     income: row.income || 0,
     expenses: row.expenses || 0,
-    net: row.net || 0
+    net: row.net || 0,
+    // Always the whole household's split, so a filtered view can still show
+    // where it sits among everyone.
+    by_person: splitByPerson(db, base, params)
   });
 });
 
@@ -1214,7 +1253,7 @@ app.post('/api/receipts/ingest', ingestUpload.single('receipt'), (req, res) => {
   const actorName = actor.display_name || actor.username || 'Someone';
 
   temporalClient.workflow.start('receiptIngestWorkflow', {
-    args: [{ receiptFile: req.file.filename, excludeEndpoint: myEndpoint, actorName }],
+    args: [{ receiptFile: req.file.filename, excludeEndpoint: myEndpoint, actorName, personId: mePersonId(req) }],
     taskQueue: 'finance-tq',
     workflowId: `receipt-ingest-${req.file.filename}`
   })
@@ -1236,6 +1275,9 @@ app.get('/api/budgets', (req, res) => {
 // Budget status: each category's budget vs actual spending for a given month
 app.get('/api/budgets/status', (req, res) => {
   const month = req.query.month || new Date().toISOString().slice(0, 7);
+  // ?person= narrows `spent` to one person's (or Shared) spending; the budget
+  // itself stays household-wide. by_person always splits the whole category.
+  const pf = reqPersonFilter(req, 't.person_id');
   const rows = db.prepare(`
     SELECT
       b.id, b.category, b.amount AS budget,
@@ -1245,9 +1287,23 @@ app.get('/api/budgets/status', (req, res) => {
       ON lower(t.category) = lower(b.category)
       AND strftime('%Y-%m', t.date) = ?
       AND t.amount < 0
+      ${pf ? `AND ${pf.sql}` : ''}
     GROUP BY b.id
     ORDER BY b.category COLLATE NOCASE
+  `).all(month, ...(pf ? pf.params : []));
+  const split = db.prepare(`
+    SELECT b.id AS budget_id, t.person_id, SUM(ABS(t.amount)) AS spent
+    FROM budgets b
+    JOIN transactions t
+      ON lower(t.category) = lower(b.category)
+      AND strftime('%Y-%m', t.date) = ?
+      AND t.amount < 0
+    GROUP BY b.id, t.person_id
   `).all(month);
+  for (const r of rows) {
+    r.by_person = split.filter(x => x.budget_id === r.id)
+      .map(x => ({ person_id: x.person_id, spent: x.spent }));
+  }
   res.json(rows);
 });
 
@@ -1283,13 +1339,13 @@ app.get('/api/savings-goals', (req, res) => {
     params.push(parseInt(active));
   }
   sql += ' ORDER BY active DESC, created_at DESC';
-  res.json(db.prepare(sql).all(...params));
+  res.json(db.prepare(sql).all(...params).map(withContributions));
 });
 
 app.get('/api/savings-goals/:id', (req, res) => {
   const row = db.prepare('SELECT * FROM savings_goals WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Not found' });
-  res.json(row);
+  res.json(withContributions(row));
 });
 
 app.post('/api/savings-goals', (req, res) => {
@@ -1346,13 +1402,23 @@ app.post('/api/savings-goals/:id/contribute', (req, res) => {
   const amount = parseFloat(req.body.amount);
   if (isNaN(amount) || amount === 0) return res.status(400).json({ error: 'a non-zero amount is required' });
 
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
+  const personId = who.given ? who.id : mePersonId(req);
+
   const wasReached = goal.saved_amount >= goal.target_amount;
   const newSaved = Math.max(0, goal.saved_amount + amount);
-  db.prepare(
-    "UPDATE savings_goals SET saved_amount = ?, updated_at = datetime('now') WHERE id = ?"
-  ).run(newSaved, goal.id);
+  db.transaction(() => {
+    db.prepare(
+      "UPDATE savings_goals SET saved_amount = ?, updated_at = datetime('now') WHERE id = ?"
+    ).run(newSaved, goal.id);
+    // Log what actually moved (a withdrawal can't take the goal below zero).
+    db.prepare(
+      'INSERT INTO savings_contributions (goal_id, person_id, amount, date) VALUES (?, ?, ?, ?)'
+    ).run(goal.id, personId, newSaved - goal.saved_amount, new Date().toISOString().slice(0, 10));
+  })();
 
-  const updated = db.prepare('SELECT * FROM savings_goals WHERE id = ?').get(goal.id);
+  const updated = withContributions(db.prepare('SELECT * FROM savings_goals WHERE id = ?').get(goal.id));
   res.json({ goal: updated, reached: !wasReached && updated.saved_amount >= updated.target_amount });
 });
 
@@ -1411,18 +1477,244 @@ app.get('/api/payees/suggest-category', (req, res) => {
   res.json({ category: row?.category || null, count: row?.cnt || 0 });
 });
 
+// ─── PEOPLE (household members) ───────────────────────────────────────────────
+// Who a transaction, subscription, bill or savings contribution belongs to.
+// person_id = people.id, or NULL for "Shared" (the household as a whole). A
+// person may be linked to a login (user_id) — then they're "me" when signed in
+// and their new entries default to them. Validation lives in lib/people.js.
+// Managing people is admin-only (db/rbac.js default-deny); every report takes
+// ?person=<id>|shared|me and most also return a by_person split.
+
+// The signed-in user's person id, or null.
+function mePersonId(req) {
+  const uid = req.session?.user?.id;
+  if (!uid) return null;
+  return db.prepare('SELECT id FROM people WHERE user_id = ? AND active = 1').get(uid)?.id || null;
+}
+
+// Read a client-sent person_id for a row being written: { given:false } (keep
+// default), { given:true, id } (id or null=Shared), or { error }.
+function resolveRowPerson(raw) {
+  const p = parsePersonId(raw);
+  if (p.error || !p.given || p.id === null) return p;
+  if (!db.prepare('SELECT 1 FROM people WHERE id = ?').get(p.id)) return { error: 'unknown person' };
+  return p;
+}
+
+// ?person= on this request → { sql, params } on `col`, or null for everyone.
+function reqPersonFilter(req, col = 'person_id') {
+  return personFilter(req.query.person, col, { meId: mePersonId(req) });
+}
+
+// Income / spending / net per person (Shared = person_id NULL) over the
+// transactions matching `where` (plain column names; may use `params`).
+// `h` is the DB handle, so the token-gated endpoints can pass the read-only one.
+function splitByPerson(h, where, params = []) {
+  return h.prepare(`
+    SELECT t.person_id, p.name, p.color,
+           COALESCE(SUM(CASE WHEN t.amount > 0 THEN t.amount END), 0)      AS income,
+           COALESCE(SUM(CASE WHEN t.amount < 0 THEN ABS(t.amount) END), 0) AS expenses,
+           COUNT(*) AS tx_count
+    FROM (SELECT person_id, amount FROM transactions WHERE ${where}) t
+    LEFT JOIN people p ON p.id = t.person_id
+    GROUP BY t.person_id
+    ORDER BY income DESC, expenses DESC
+  `).all(...params).map(r => ({
+    person_id: r.person_id,
+    name: r.person_id == null ? 'Shared' : (r.name || 'Removed person'),
+    color: r.person_id == null ? SHARED_COLOR : (r.color || SHARED_COLOR),
+    income: r.income,
+    expenses: r.expenses,
+    net: r.income - r.expenses,
+    tx_count: r.tx_count,
+  }));
+}
+
+// Add who saved what to a savings goal. `unattributed` is anything in
+// saved_amount that no contribution explains (e.g. an admin edited the total).
+function withContributions(goal) {
+  if (!goal) return goal;
+  const by = db.prepare(`
+    SELECT person_id, SUM(amount) AS amount FROM savings_contributions
+    WHERE goal_id = ? GROUP BY person_id ORDER BY amount DESC
+  `).all(goal.id).filter(r => Math.abs(r.amount) >= 0.005);
+  const tracked = by.reduce((a, r) => a + r.amount, 0);
+  const rest = Math.round((goal.saved_amount - tracked) * 100) / 100;
+  return { ...goal, by_person: by, unattributed: Math.abs(rest) >= 0.01 ? rest : 0 };
+}
+
+// A rule's action value must make sense for its action type.
+function validateRuleAction(type, value) {
+  const v = String(value ?? '').trim();
+  if (!v) return 'action value is required';
+  if (type === 'set_person' && v !== 'shared' &&
+      !db.prepare('SELECT 1 FROM people WHERE id = ?').get(Number(v) || 0)) {
+    return 'set_person needs a person id or "shared"';
+  }
+  return null;
+}
+
+// Give an admin/member login a person (link one with the same name, or create
+// one). Viewers only look, so they don't get one. Returns the person id or null.
+function ensurePersonForUser(userId) {
+  const u = db.prepare('SELECT id, username, display_name, role FROM users WHERE id = ?').get(userId);
+  if (!u || u.role === 'viewer') return null;
+  const linked = db.prepare('SELECT id FROM people WHERE user_id = ?').get(u.id);
+  if (linked) return linked.id;
+  const name = personNameForUser(u);
+  if (!name) return null;
+  // An unlinked person who is clearly them (exact name, or the only one with
+  // their first name — e.g. "Priya" saved as an earner before she signed in).
+  const free = matchPersonByName(name, db.prepare('SELECT id, name FROM people WHERE user_id IS NULL').all());
+  if (free) {
+    db.prepare('UPDATE people SET user_id = ?, active = 1 WHERE id = ?').run(u.id, free.id);
+    return free.id;
+  }
+  return createPerson(name, u.id);
+}
+
+function createPerson(name, userId = null) {
+  let n = name, i = 2;
+  while (db.prepare('SELECT 1 FROM people WHERE lower(name) = lower(?)').get(n)) n = `${name} ${i++}`;
+  const used = db.prepare('SELECT color FROM people').all().map(r => r.color);
+  return db.prepare('INSERT INTO people (name, color, user_id) VALUES (?, ?, ?)')
+    .run(n, nextColor(used), userId).lastInsertRowid;
+}
+
+function personRow(id) {
+  return db.prepare(`
+    SELECT p.id, p.name, p.color, p.user_id, p.active, p.created_at,
+           u.username, u.display_name AS user_display_name
+    FROM people p LEFT JOIN users u ON u.id = p.user_id WHERE p.id = ?
+  `).get(id);
+}
+
+app.get('/api/people', (req, res) => {
+  const me = mePersonId(req);
+  const rows = db.prepare(`
+    SELECT p.id, p.name, p.color, p.user_id, p.active, p.created_at,
+           u.username, u.display_name AS user_display_name
+    FROM people p LEFT JOIN users u ON u.id = p.user_id
+    ${req.query.all ? '' : 'WHERE p.active = 1'}
+    ORDER BY p.active DESC, p.id
+  `).all();
+  // Usernames can be email addresses — only admins (who link logins) see them.
+  const isAdmin = req.session?.user?.role === 'admin';
+  res.json({
+    people: rows.map(r => ({ ...r, username: isAdmin ? r.username : null, is_me: r.id === me })),
+    shared: { id: null, name: 'Shared', color: SHARED_COLOR },
+    me,
+  });
+});
+
+// Logins an admin can link a person to (no emails — names and roles only).
+app.get('/api/people/logins', (req, res) => {
+  if (req.session?.user?.role !== 'admin') return res.status(403).json({ error: 'admin only' });
+  res.json(db.prepare(`
+    SELECT u.id, u.username, u.display_name, u.role, p.id AS person_id
+    FROM users u LEFT JOIN people p ON p.user_id = u.id ORDER BY u.id
+  `).all());
+});
+
+// Per-person income/spending for a month (?month=YYYY-MM), a year (?year=YYYY)
+// or all time; every active person is listed even with nothing logged.
+app.get('/api/people/summary', (req, res) => {
+  const { month, year } = req.query;
+  let where = '1', params = [];
+  if (/^\d{4}-\d{2}$/.test(month || '')) { where = "strftime('%Y-%m', date) = ?"; params = [month]; }
+  else if (/^\d{4}$/.test(year || '')) { where = "strftime('%Y', date) = ?"; params = [year]; }
+  const split = splitByPerson(db, where, params);
+  const people = db.prepare('SELECT id, name, color FROM people WHERE active = 1 ORDER BY id').all();
+  const zero = { income: 0, expenses: 0, net: 0, tx_count: 0 };
+  const rows = [
+    ...people.map(p => split.find(x => x.person_id === p.id) || { person_id: p.id, name: p.name, color: p.color, ...zero }),
+    ...split.filter(x => x.person_id != null && !people.some(p => p.id === x.person_id)),
+    split.find(x => x.person_id == null) || { person_id: null, name: 'Shared', color: SHARED_COLOR, ...zero },
+  ];
+  res.json(rows);
+});
+
+app.post('/api/people', (req, res) => {
+  const { value, error } = normalizePerson(req.body);
+  if (error) return res.status(400).json({ error });
+  if (db.prepare('SELECT 1 FROM people WHERE lower(name) = lower(?)').get(value.name)) {
+    return res.status(409).json({ error: `${value.name} is already in the household` });
+  }
+  if (value.user_id && db.prepare('SELECT 1 FROM people WHERE user_id = ?').get(value.user_id)) {
+    return res.status(409).json({ error: 'that login is already linked to someone' });
+  }
+  const used = db.prepare('SELECT color FROM people').all().map(r => r.color);
+  const id = db.prepare('INSERT INTO people (name, color, user_id) VALUES (?, ?, ?)')
+    .run(value.name, value.color || nextColor(used), value.user_id ?? null).lastInsertRowid;
+  res.status(201).json(personRow(id));
+});
+
+app.put('/api/people/:id', (req, res) => {
+  const existing = db.prepare('SELECT * FROM people WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Not found' });
+  const { value, error } = normalizePerson(req.body, { partial: true });
+  if (error) return res.status(400).json({ error });
+  if (value.name && db.prepare('SELECT 1 FROM people WHERE lower(name) = lower(?) AND id != ?').get(value.name, existing.id)) {
+    return res.status(409).json({ error: `${value.name} is already in the household` });
+  }
+  if (value.user_id && db.prepare('SELECT 1 FROM people WHERE user_id = ? AND id != ?').get(value.user_id, existing.id)) {
+    return res.status(409).json({ error: 'that login is already linked to someone' });
+  }
+  const cols = Object.keys(value);
+  if (cols.length) {
+    db.prepare(`UPDATE people SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE id = ?`)
+      .run(...cols.map(c => value[c]), existing.id);
+  }
+  res.json(personRow(existing.id));
+});
+
+// Remove a person. Everything of theirs moves to ?into=<person id> (e.g. merging
+// a duplicate) or, by default, to Shared. Their paychecks move too, or are
+// dropped when there's no one to move them to.
+app.delete('/api/people/:id', (req, res) => {
+  const existing = db.prepare('SELECT * FROM people WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Not found' });
+  const into = resolveRowPerson(req.query.into ?? null);
+  if (into.error) return res.status(400).json({ error: into.error });
+  if (into.id === existing.id) return res.status(400).json({ error: 'cannot merge a person into themselves' });
+  const target = into.id ?? null;
+  // A login-linked person would just be recreated (empty) at their next sign-in,
+  // so they can only be merged into someone — and their login comes along when
+  // the target has none (fixing a duplicate made before they first signed in).
+  if (existing.user_id && target == null) {
+    return res.status(400).json({ error: `${existing.name} signs in with their own login — merge them into another person, or remove their finance group in Authentik first` });
+  }
+  const targetRow = target == null ? null : db.prepare('SELECT user_id FROM people WHERE id = ?').get(target);
+  const moveLogin = existing.user_id && targetRow && !targetRow.user_id;
+  const moved = {};
+  db.transaction(() => {
+    if (moveLogin) {
+      db.prepare('UPDATE people SET user_id = NULL WHERE id = ?').run(existing.id);
+      db.prepare('UPDATE people SET user_id = ? WHERE id = ?').run(existing.user_id, target);
+    }
+    for (const t of ['transactions', 'subscriptions', 'reminders', 'savings_contributions']) {
+      moved[t] = db.prepare(`UPDATE ${t} SET person_id = ? WHERE person_id = ?`).run(target, existing.id).changes;
+    }
+    db.prepare("UPDATE rules SET action_value = ? WHERE action_type = 'set_person' AND action_value = ?")
+      .run(target == null ? 'shared' : String(target), String(existing.id));
+    const list = loadPaychecks();
+    savePaychecks(target == null
+      ? list.filter(p => p.person_id !== existing.id)
+      : list.map(p => p.person_id === existing.id ? { ...p, person_id: target } : p));
+    db.prepare('DELETE FROM people WHERE id = ?').run(existing.id);
+  })();
+  res.json({ ok: true, moved_to: target, moved, login_moved: !!moveLogin });
+});
+
 // ─── PAYCHECKS (household income) ─────────────────────────────────────────────
 // One saved paycheck per earner (or per job), so logging anyone's regular pay is
 // one tap instead of retyping a full transaction. Stored as a JSON array in
-// app_settings under 'paychecks' (validation lives in lib/paychecks.js). Each
-// paycheck's next payday is derived from the last income logged from its payee
-// plus its frequency, so there's no stored "next date" to drift. Logging still
-// goes through POST /api/transactions. Saving/removing a paycheck is admin-only
-// (db/rbac.js default-deny); any member can log income.
-//
-// This replaced the single 'default_income' setting (PR #66). The first read
-// carries that default over as the first admin's paycheck; the old key is left
-// in place so a rollback still finds it.
+// app_settings under 'paychecks' (validation lives in lib/paychecks.js); each
+// points at a household person. A paycheck's next payday is derived from the
+// last income logged from its payee BY that person, plus its frequency, so
+// there's no stored "next date" to drift and two people at one employer don't
+// collide. Logging still goes through POST /api/transactions. Saving/removing a
+// paycheck is admin-only (db/rbac.js default-deny); any member can log income.
 
 const { FREQUENCIES: INCOME_FREQUENCIES, newId: newPaycheckId, normalizePaycheck,
         parsePaychecks, migrateLegacyDefault } = require('./lib/paychecks');
@@ -1432,26 +1724,56 @@ function savePaychecks(list) {
     .run(JSON.stringify(list));
 }
 
+// The first admin's person: the household's original (and until now only) earner.
+function ownerPersonId() {
+  const admin = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get();
+  return admin ? ensurePersonForUser(admin.id) : null;
+}
+
 function loadPaychecks() {
   const raw = db.prepare("SELECT value FROM app_settings WHERE key = 'paychecks'").get()?.value;
-  if (raw !== undefined) return parsePaychecks(raw);
-  // First read since multi-earner support: migrate the old single default.
-  const legacy = db.prepare("SELECT value FROM app_settings WHERE key = 'default_income'").get()?.value;
-  const owner = db.prepare("SELECT display_name, username FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get();
-  const name = owner?.display_name || String(owner?.username || '').split('@')[0];
-  const list = migrateLegacyDefault(legacy, name);
-  savePaychecks(list);
+  if (raw === undefined) {
+    // Never saved: carry over PR #66's single default as the owner's paycheck.
+    const legacy = db.prepare("SELECT value FROM app_settings WHERE key = 'default_income'").get()?.value;
+    const list = migrateLegacyDefault(legacy, ownerPersonId());
+    savePaychecks(list);
+    return list;
+  }
+  const list = parsePaychecks(raw);
+  // PR #67 saved the earner as free text; point those at a person (matched by
+  // name, or created) once and save.
+  if (list.some(p => !p.person_id)) {
+    // Earners were typed by hand ("Priya") while logins carry full names
+    // ("Priya Rao"), so match on the person's name OR their login's display
+    // name / username, exact first, then a unique first name; only a name that
+    // matches no one becomes a new (login-less) person.
+    const candidates = () => db.prepare(`
+      SELECT p.id, p.name, u.display_name, u.username FROM people p LEFT JOIN users u ON u.id = p.user_id
+    `).all().map(r => ({ id: r.id, name: r.name,
+      aliases: [r.display_name, String(r.username || '').split('@')[0]].filter(Boolean) }));
+    const fixed = list.map(({ earner, ...p }) => {
+      if (p.person_id) return p;
+      const who = String(earner).trim().slice(0, 40) || 'Earner';
+      const match = matchPersonByName(who, candidates());
+      if (!match) console.log(`[people] paycheck earner "${who}" matched no one — created a person for it`);
+      return { ...p, person_id: match ? match.id : createPerson(who) };
+    });
+    savePaychecks(fixed);
+    return fixed;
+  }
   return list;
 }
 
-// Add last_date / next_date (YYYY-MM-DD) from the income actually logged.
+// Add the earner's name/colour and last_date / next_date from logged income.
 function withPaydays(p) {
+  const person = db.prepare('SELECT name, color FROM people WHERE id = ?').get(p.person_id);
   const lastDate = db.prepare(
-    'SELECT MAX(date) AS d FROM transactions WHERE amount > 0 AND lower(payee) = lower(?)'
-  ).get(p.payee)?.d || null;
+    'SELECT MAX(date) AS d FROM transactions WHERE amount > 0 AND lower(payee) = lower(?) AND person_id = ?'
+  ).get(p.payee, p.person_id)?.d || null;
   const step = INCOME_FREQUENCIES[p.frequency] || INCOME_FREQUENCIES.weekly;
   const nextDate = lastDate ? db.prepare('SELECT date(?, ?) AS d').get(lastDate, step).d : null;
-  return { ...p, last_date: lastDate, next_date: nextDate };
+  return { ...p, earner: person?.name || 'Removed person', color: person?.color || SHARED_COLOR,
+           last_date: lastDate, next_date: nextDate };
 }
 
 // Guess a frequency from the median gap between recent paychecks from one payee.
@@ -1467,6 +1789,11 @@ function inferIncomeFrequency(payee) {
   return median <= 10 ? 'weekly' : median <= 20 ? 'biweekly' : 'monthly';
 }
 
+function checkPaycheckPerson(value) {
+  return db.prepare('SELECT 1 FROM people WHERE id = ? AND active = 1').get(value.person_id)
+    ? null : 'person_id must be an active household person';
+}
+
 app.get('/api/income/paychecks', (req, res) => {
   const paychecks = loadPaychecks().map(withPaydays);
   let suggestion = null;
@@ -1474,12 +1801,12 @@ app.get('/api/income/paychecks', (req, res) => {
     // Nothing saved yet — suggest the most recent income so the first paycheck
     // logged through the form can be remembered with one tick.
     const last = db.prepare(`
-      SELECT payee, amount, category FROM transactions
+      SELECT payee, amount, category, person_id FROM transactions
       WHERE amount > 0 ORDER BY date DESC, id DESC LIMIT 1
     `).get();
     if (last) {
       suggestion = { payee: last.payee, amount: last.amount, category: last.category || null,
-                     notes: null, frequency: inferIncomeFrequency(last.payee) };
+                     notes: null, frequency: inferIncomeFrequency(last.payee), person_id: last.person_id };
     }
   }
   res.json({ paychecks, suggestion });
@@ -1488,9 +1815,10 @@ app.get('/api/income/paychecks', (req, res) => {
 app.post('/api/income/paychecks', (req, res) => {
   const { value, error } = normalizePaycheck(req.body, { resolvePayee: p => resolvePayee(db, p) });
   if (error) return res.status(400).json({ error });
-  const list = loadPaychecks();
+  const bad = checkPaycheckPerson(value);
+  if (bad) return res.status(400).json({ error: bad });
   const paycheck = { id: newPaycheckId(), ...value };
-  savePaychecks([...list, paycheck]);
+  savePaychecks([...loadPaychecks(), paycheck]);
   res.status(201).json(withPaydays(paycheck));
 });
 
@@ -1500,6 +1828,8 @@ app.put('/api/income/paychecks/:id', (req, res) => {
   if (i < 0) return res.status(404).json({ error: 'paycheck not found' });
   const { value, error } = normalizePaycheck(req.body, { resolvePayee: p => resolvePayee(db, p) });
   if (error) return res.status(400).json({ error });
+  const bad = checkPaycheckPerson(value);
+  if (bad) return res.status(400).json({ error: bad });
   list[i] = { id: list[i].id, ...value };
   savePaychecks(list);
   res.json(withPaydays(list[i]));
@@ -1517,12 +1847,11 @@ app.delete('/api/income/paychecks/:id', (req, res) => {
 
 app.get('/api/subscriptions', (req, res) => {
   const { active } = req.query;
-  let sql = 'SELECT * FROM subscriptions';
-  const params = [];
-  if (active !== undefined) {
-    sql += ' WHERE active = ?';
-    params.push(parseInt(active));
-  }
+  const conds = [], params = [];
+  if (active !== undefined) { conds.push('active = ?'); params.push(parseInt(active)); }
+  const pf = reqPersonFilter(req);
+  if (pf) { conds.push(pf.sql); params.push(...pf.params); }
+  let sql = 'SELECT * FROM subscriptions' + (conds.length ? ' WHERE ' + conds.join(' AND ') : '');
   sql += ' ORDER BY next_due_date ASC';
   res.json(db.prepare(sql).all(...params));
 });
@@ -1620,11 +1949,13 @@ app.post('/api/subscriptions', (req, res) => {
   if (!name || amount === undefined || !billing_cycle || !next_due_date) {
     return res.status(400).json({ error: 'name, amount, billing_cycle, next_due_date are required' });
   }
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
   const result = db.prepare(`
-    INSERT INTO subscriptions (name, amount, billing_cycle, next_due_date, category, payee, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO subscriptions (name, amount, billing_cycle, next_due_date, category, payee, notes, person_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(name, parseFloat(amount), billing_cycle, next_due_date, category || null,
-        payee ? resolvePayee(db, payee) : null, notes || null);
+        payee ? resolvePayee(db, payee) : null, notes || null, who.given ? who.id : mePersonId(req));
   res.json(db.prepare('SELECT * FROM subscriptions WHERE id = ?').get(result.lastInsertRowid));
 });
 
@@ -1637,6 +1968,9 @@ app.put('/api/subscriptions/:id', (req, res) => {
   if (updates.amount) updates.amount = parseFloat(updates.amount);
   if (updates.active !== undefined) updates.active = parseInt(updates.active);
   if (updates.payee) updates.payee = resolvePayee(db, updates.payee);
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
+  if (who.given) updates.person_id = who.id;
 
   if (Object.keys(updates).length === 0) return res.json(existing);
   const setClauses = Object.keys(updates).map(k => `${k} = ?`).join(', ');
@@ -1692,8 +2026,8 @@ app.post('/api/subscriptions/:id/pay', (req, res) => {
   }
 
   const txResult = db.prepare(
-    'INSERT INTO transactions (date, payee, category, amount, notes, source) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(today, resolvePayee(db, sub.name), sub.category || 'Subscriptions', -Math.abs(sub.amount), `Subscription: ${sub.name}`, 'subscription');
+    'INSERT INTO transactions (date, payee, category, amount, notes, source, person_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(today, resolvePayee(db, sub.name), sub.category || 'Subscriptions', -Math.abs(sub.amount), `Subscription: ${sub.name}`, 'subscription', sub.person_id ?? null);
   res.json({ next_due_date: nextDate, transaction_id: txResult.lastInsertRowid, skipped: false });
 });
 
@@ -1712,6 +2046,8 @@ app.get('/api/reminders', (req, res) => {
     sql += ' AND due_date <= date(\'now\', ? || \' days\')';
     params.push(`+${upcoming_days}`);
   }
+  const pf = reqPersonFilter(req);
+  if (pf) { sql += ` AND ${pf.sql}`; params.push(...pf.params); }
   sql += ' ORDER BY due_date ASC';
   res.json(db.prepare(sql).all(...params));
 });
@@ -1784,10 +2120,13 @@ app.get('/api/reminders/:id', (req, res) => {
 app.post('/api/reminders', (req, res) => {
   const { title, due_date, amount, category, recurring, recur_days, notes } = req.body;
   if (!title || !due_date) return res.status(400).json({ error: 'title and due_date are required' });
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
   const result = db.prepare(`
-    INSERT INTO reminders (title, due_date, amount, category, recurring, recur_days, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(title, due_date, amount || null, category || null, recurring ? 1 : 0, recur_days || null, notes || null);
+    INSERT INTO reminders (title, due_date, amount, category, recurring, recur_days, notes, person_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(title, due_date, amount || null, category || null, recurring ? 1 : 0, recur_days || null, notes || null,
+         who.given ? who.id : mePersonId(req));
   res.json(db.prepare('SELECT * FROM reminders WHERE id = ?').get(result.lastInsertRowid));
 });
 
@@ -1797,6 +2136,10 @@ app.put('/api/reminders/:id', (req, res) => {
   const fields = ['title', 'due_date', 'amount', 'category', 'recurring', 'recur_days', 'paid', 'paid_date', 'notes'];
   const updates = {};
   fields.forEach(f => { if (req.body[f] !== undefined) updates[f] = req.body[f]; });
+  const who = resolveRowPerson(req.body.person_id);
+  if (who.error) return res.status(400).json({ error: who.error });
+  if (who.given) updates.person_id = who.id;
+  if (Object.keys(updates).length === 0) return res.json(existing);
   const setClauses = Object.keys(updates).map(k => `${k} = ?`).join(', ');
   db.prepare(`UPDATE reminders SET ${setClauses} WHERE id = ?`).run(...Object.values(updates), req.params.id);
   res.json(db.prepare('SELECT * FROM reminders WHERE id = ?').get(req.params.id));
@@ -1824,8 +2167,8 @@ app.post('/api/reminders/:id/pay', (req, res) => {
       skipped = true;
     } else {
       const txResult = db.prepare(
-        'INSERT INTO transactions (date, payee, category, amount, notes, source) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run(today, resolvePayee(db, reminder.title), reminder.category || 'Bills', -Math.abs(reminder.amount), `Bill: ${reminder.title}`, 'bill');
+        'INSERT INTO transactions (date, payee, category, amount, notes, source, person_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).run(today, resolvePayee(db, reminder.title), reminder.category || 'Bills', -Math.abs(reminder.amount), `Bill: ${reminder.title}`, 'bill', reminder.person_id ?? null);
       transaction_id = txResult.lastInsertRowid;
     }
   }
@@ -1836,9 +2179,9 @@ app.post('/api/reminders/:id/pay', (req, res) => {
     nextDate.setDate(nextDate.getDate() + reminder.recur_days);
     const nextDue = nextDate.toISOString().split('T')[0];
     const r = db.prepare(`
-      INSERT INTO reminders (title, due_date, amount, category, recurring, recur_days, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(reminder.title, nextDue, reminder.amount, reminder.category, 1, reminder.recur_days, reminder.notes);
+      INSERT INTO reminders (title, due_date, amount, category, recurring, recur_days, notes, person_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(reminder.title, nextDue, reminder.amount, reminder.category, 1, reminder.recur_days, reminder.notes, reminder.person_id ?? null);
     next = db.prepare('SELECT * FROM reminders WHERE id = ?').get(r.lastInsertRowid);
   }
 
@@ -1854,8 +2197,9 @@ app.post('/api/reminders/:id/pay', (req, res) => {
 
 app.get('/api/charts/monthly-by-payee', (req, res) => {
   const { month } = req.query;
-  const where = month ? 'WHERE strftime(\'%Y-%m\', date) = ? AND amount < 0' : 'WHERE amount < 0';
-  const params = month ? [month] : [];
+  const pf = reqPersonFilter(req);
+  const where = (month ? 'WHERE strftime(\'%Y-%m\', date) = ? AND amount < 0' : 'WHERE amount < 0') + (pf ? ` AND ${pf.sql}` : '');
+  const params = [...(month ? [month] : []), ...(pf ? pf.params : [])];
   const rows = db.prepare(`
     SELECT MIN(payee) AS payee, SUM(amount) as total, COUNT(*) as count
     FROM transactions ${where}
@@ -1871,23 +2215,25 @@ app.get('/api/charts/spending-trend', (req, res) => {
   // oldest bar is never a partial month — date('now', '-N months') would clip
   // the first bar to today's day-of-month and drop early-month transactions.
   const boundary = ytd ? "date('now', 'start of year')" : "date('now', 'start of month', ?)";
+  const pf = reqPersonFilter(req);
   const rows = db.prepare(`
     SELECT strftime('%Y-%m', date) as month,
            SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END) as expenses,
            SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END) as income
     FROM transactions
-    WHERE date >= ${boundary}
+    WHERE date >= ${boundary} ${pf ? `AND ${pf.sql}` : ''}
     GROUP BY month ORDER BY month ASC
-  `).all(...(ytd ? [] : [`-${months - 1} months`]));
+  `).all(...(ytd ? [] : [`-${months - 1} months`]), ...(pf ? pf.params : []));
   res.json(rows);
 });
 
 app.get('/api/charts/category-breakdown', (req, res) => {
   const { month } = req.query;
-  const where = month
+  const pf = reqPersonFilter(req);
+  const where = (month
     ? 'WHERE strftime(\'%Y-%m\', date) = ? AND amount < 0'
-    : 'WHERE amount < 0';
-  const params = month ? [month] : [];
+    : 'WHERE amount < 0') + (pf ? ` AND ${pf.sql}` : '');
+  const params = [...(month ? [month] : []), ...(pf ? pf.params : [])];
   const rows = db.prepare(`
     SELECT COALESCE(category, 'Uncategorized') as category,
            SUM(ABS(amount)) as total, COUNT(*) as count
@@ -1902,15 +2248,16 @@ app.get('/api/charts/category-monthly', (req, res) => {
   const months = parseInt(req.query.months) || 6;
   // Same full-month/year anchoring as spending-trend — never clip the first bar.
   const boundary = ytd ? "date('now', 'start of year')" : "date('now', 'start of month', ?)";
+  const pf = reqPersonFilter(req);
   const rows = db.prepare(`
     SELECT strftime('%Y-%m', date) as month,
            COALESCE(category, 'Uncategorized') as category,
            SUM(ABS(amount)) as total
     FROM transactions
-    WHERE amount < 0 AND date >= ${boundary}
+    WHERE amount < 0 AND date >= ${boundary} ${pf ? `AND ${pf.sql}` : ''}
     GROUP BY month, category
     ORDER BY month ASC
-  `).all(...(ytd ? [] : [`-${months - 1} months`]));
+  `).all(...(ytd ? [] : [`-${months - 1} months`]), ...(pf ? pf.params : []));
   res.json(rows);
 });
 
@@ -1925,6 +2272,7 @@ app.get('/api/charts/category-trend', (req, res) => {
   const category = String(req.query.category || '').trim();
   if (!category) return res.status(400).json({ error: 'category required' });
   const months = Math.max(2, Math.min(24, parseInt(req.query.months) || 6));
+  const pf = reqPersonFilter(req);
 
   const rows = db.prepare(`
     SELECT
@@ -1935,9 +2283,10 @@ app.get('/api/charts/category-trend', (req, res) => {
     WHERE amount < 0
       AND lower(category) = lower(?)
       AND date >= date('now', 'start of month', ?)
+      ${pf ? `AND ${pf.sql}` : ''}
     GROUP BY month, day
     ORDER BY month ASC, day ASC
-  `).all(category, `-${months - 1} months`);
+  `).all(category, `-${months - 1} months`, ...(pf ? pf.params : []));
 
   res.json(rows);
 });
@@ -1946,6 +2295,7 @@ app.get('/api/charts/payee-trend', (req, res) => {
   const payee = String(req.query.payee || '').trim();
   if (!payee) return res.status(400).json({ error: 'payee required' });
   const months = Math.max(2, Math.min(24, parseInt(req.query.months) || 6));
+  const pf = reqPersonFilter(req);
 
   const rows = db.prepare(`
     SELECT
@@ -1956,22 +2306,55 @@ app.get('/api/charts/payee-trend', (req, res) => {
     WHERE amount < 0
       AND lower(payee) = lower(?)
       AND date >= date('now', 'start of month', ?)
+      ${pf ? `AND ${pf.sql}` : ''}
     GROUP BY month, day
     ORDER BY month ASC, day ASC
-  `).all(payee, `-${months - 1} months`);
+  `).all(payee, `-${months - 1} months`, ...(pf ? pf.params : []));
 
   res.json(rows);
 });
 
 app.get('/api/charts/spending-heatmap', (req, res) => {
   const year = /^\d{4}$/.test(req.query.year) ? req.query.year : String(new Date().getFullYear());
+  const pf = reqPersonFilter(req);
   const rows = db.prepare(`
     SELECT date, SUM(ABS(amount)) as total
     FROM transactions
-    WHERE amount < 0 AND strftime('%Y', date) = ?
+    WHERE amount < 0 AND strftime('%Y', date) = ? ${pf ? `AND ${pf.sql}` : ''}
     GROUP BY date
     ORDER BY date
-  `).all(year);
+  `).all(year, ...(pf ? pf.params : []));
+  res.json(rows);
+});
+
+// Income and spending per person per month — the "who earned / who spent"
+// charts. One row per (month, person); person_id NULL is Shared.
+app.get('/api/charts/person-monthly', (req, res) => {
+  const ytd = req.query.range === 'ytd';
+  const months = Math.max(1, Math.min(36, parseInt(req.query.months) || 6));
+  const boundary = ytd ? "date('now', 'start of year')" : "date('now', 'start of month', ?)";
+  const rows = db.prepare(`
+    SELECT strftime('%Y-%m', date) AS month, person_id,
+           SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END)      AS income,
+           SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END) AS expenses
+    FROM transactions
+    WHERE date >= ${boundary}
+    GROUP BY month, person_id
+    ORDER BY month ASC
+  `).all(...(ytd ? [] : [`-${months - 1} months`]));
+  res.json(rows);
+});
+
+// Spending per category split by person, for one month (or all time).
+app.get('/api/charts/category-by-person', (req, res) => {
+  const { month } = req.query;
+  const rows = db.prepare(`
+    SELECT COALESCE(category, 'Uncategorized') AS category, person_id, SUM(ABS(amount)) AS total
+    FROM transactions
+    WHERE amount < 0 ${month ? "AND strftime('%Y-%m', date) = ?" : ''}
+    GROUP BY COALESCE(category, 'Uncategorized'), person_id
+    ORDER BY total DESC
+  `).all(...(month ? [month] : []));
   res.json(rows);
 });
 
@@ -1980,6 +2363,11 @@ app.get('/api/charts/spending-heatmap', (req, res) => {
 app.get('/api/year-review/:year', (req, res) => {
   const year = req.params.year;
   if (!/^\d{4}$/.test(year)) return res.status(400).json({ error: 'Invalid year' });
+  // ?person= narrows every figure to one person (or Shared); by_person and
+  // monthly_by_person always cover the whole household.
+  const pf = reqPersonFilter(req);
+  const andP = pf ? ` AND ${pf.sql}` : '';
+  const pp = pf ? pf.params : [];
 
   const summary = db.prepare(`
     SELECT
@@ -1988,8 +2376,8 @@ app.get('/api/year-review/:year', (req, res) => {
       SUM(amount)                                              AS net,
       COUNT(*)                                                 AS tx_count
     FROM transactions
-    WHERE strftime('%Y', date) = ?
-  `).get(year);
+    WHERE strftime('%Y', date) = ?${andP}
+  `).get(year, ...pp);
 
   const monthly = db.prepare(`
     SELECT
@@ -1997,10 +2385,10 @@ app.get('/api/year-review/:year', (req, res) => {
       SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END)           AS income,
       ABS(SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END))      AS expenses
     FROM transactions
-    WHERE strftime('%Y', date) = ?
+    WHERE strftime('%Y', date) = ?${andP}
     GROUP BY month
     ORDER BY month
-  `).all(year);
+  `).all(year, ...pp);
 
   const categories = db.prepare(`
     SELECT
@@ -2008,18 +2396,29 @@ app.get('/api/year-review/:year', (req, res) => {
       SUM(ABS(amount))                    AS total,
       COUNT(*)                            AS count
     FROM transactions
-    WHERE strftime('%Y', date) = ? AND amount < 0
+    WHERE strftime('%Y', date) = ? AND amount < 0${andP}
     GROUP BY category
     ORDER BY total DESC
     LIMIT 10
-  `).all(year);
+  `).all(year, ...pp);
 
   const top_expenses = db.prepare(`
-    SELECT id, date, payee, category, amount, notes
+    SELECT id, date, payee, category, amount, notes, person_id
     FROM transactions
-    WHERE strftime('%Y', date) = ? AND amount < 0
+    WHERE strftime('%Y', date) = ? AND amount < 0${andP}
     ORDER BY amount ASC
     LIMIT 5
+  `).all(year, ...pp);
+
+  const by_person = splitByPerson(db, "strftime('%Y', date) = ?", [year]);
+  const monthly_by_person = db.prepare(`
+    SELECT strftime('%m', date) AS month, person_id,
+           SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END)      AS income,
+           SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END) AS expenses
+    FROM transactions
+    WHERE strftime('%Y', date) = ?
+    GROUP BY month, person_id
+    ORDER BY month
   `).all(year);
 
   const available_years = db.prepare(`
@@ -2039,6 +2438,8 @@ app.get('/api/year-review/:year', (req, res) => {
     monthly,
     categories,
     top_expenses,
+    by_person,
+    monthly_by_person,
     available_years
   });
 });
@@ -2047,7 +2448,7 @@ app.get('/api/year-review/:year', (req, res) => {
 
 const VALID_FIELDS = new Set(['payee', 'notes', 'amount']);
 const VALID_OPS    = new Set(['contains', 'equals', 'starts_with', 'ends_with', 'gt', 'lt', 'gte', 'lte', 'eq']);
-const VALID_ACTIONS = new Set(['set_category']);
+const VALID_ACTIONS = new Set(['set_category', 'set_person']);
 
 app.get('/api/rules', (req, res) => {
   res.json(db.prepare('SELECT * FROM rules ORDER BY priority DESC, id ASC').all());
@@ -2061,6 +2462,8 @@ app.post('/api/rules', (req, res) => {
   if (!VALID_FIELDS.has(condition_field))  return res.status(400).json({ error: 'Invalid condition field' });
   if (!VALID_OPS.has(condition_op))        return res.status(400).json({ error: 'Invalid condition operator' });
   if (!VALID_ACTIONS.has(action_type))     return res.status(400).json({ error: 'Invalid action type' });
+  const actionErr = validateRuleAction(action_type, action_value);
+  if (actionErr) return res.status(400).json({ error: actionErr });
 
   const result = db.prepare(
     'INSERT INTO rules (name, condition_field, condition_op, condition_value, action_type, action_value, priority) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -2072,6 +2475,11 @@ app.put('/api/rules/:id', (req, res) => {
   const rule = db.prepare('SELECT * FROM rules WHERE id = ?').get(req.params.id);
   if (!rule) return res.status(404).json({ error: 'Not found' });
   const { name, condition_field, condition_op, condition_value, action_type, action_value, priority, enabled } = req.body;
+  if (action_type !== undefined && !VALID_ACTIONS.has(action_type)) return res.status(400).json({ error: 'Invalid action type' });
+  if (action_type !== undefined || action_value !== undefined) {
+    const actionErr = validateRuleAction(action_type ?? rule.action_type, action_value ?? rule.action_value);
+    if (actionErr) return res.status(400).json({ error: actionErr });
+  }
   db.prepare(`UPDATE rules SET name=?, condition_field=?, condition_op=?, condition_value=?,
     action_type=?, action_value=?, priority=?, enabled=? WHERE id=?`).run(
     name ?? rule.name, condition_field ?? rule.condition_field,
@@ -2096,14 +2504,15 @@ app.post('/api/rules/apply', (req, res) => {
   if (!rules.length) return res.json({ updated: 0 });
 
   const txs    = db.prepare('SELECT * FROM transactions').all();
-  const update = db.prepare("UPDATE transactions SET category=?, updated_at=datetime('now') WHERE id=?");
+  const update = db.prepare("UPDATE transactions SET category=?, person_id=?, updated_at=datetime('now') WHERE id=?");
   let updated  = 0;
 
   db.transaction(() => {
     for (const tx of txs) {
       const resolved = applyRules({ payee: tx.payee, amount: tx.amount, notes: tx.notes, category: tx.category });
-      if (resolved.category !== tx.category) {
-        update.run(resolved.category, tx.id);
+      const person = resolved.person_id !== undefined ? resolved.person_id : tx.person_id;
+      if (resolved.category !== tx.category || person !== tx.person_id) {
+        update.run(resolved.category, person, tx.id);
         updated++;
       }
     }
@@ -2148,18 +2557,23 @@ const { validateReadonlySql, NLQUERY_ROW_CAP } = require('./db/sql-safety');
 const NLQUERY_SCHEMA_DOC = `
 You are a SQLite expert for a personal finance app. Tables (only these — never reference any others):
 
-transactions(id, date TEXT 'YYYY-MM-DD', payee TEXT, category TEXT, amount REAL, notes TEXT, source TEXT)
+transactions(id, date TEXT 'YYYY-MM-DD', payee TEXT, category TEXT, amount REAL, notes TEXT, source TEXT, person_id INTEGER)
   -- amount is NEGATIVE for expenses/spending, POSITIVE for income.
+  -- person_id = people.id of whose transaction it is; NULL means Shared (the household).
+people(id, name TEXT, active INTEGER)               -- the household members
 budgets(id, category TEXT, amount REAL)            -- monthly budget per category
-subscriptions(id, name TEXT, amount REAL, billing_cycle TEXT, next_due_date TEXT, category TEXT, payee TEXT, active INTEGER)
-reminders(id, title TEXT, due_date TEXT, amount REAL, category TEXT, paid INTEGER)
+subscriptions(id, name TEXT, amount REAL, billing_cycle TEXT, next_due_date TEXT, category TEXT, payee TEXT, active INTEGER, person_id INTEGER)
+reminders(id, title TEXT, due_date TEXT, amount REAL, category TEXT, paid INTEGER, person_id INTEGER)
 categories(id, name TEXT)
+savings_contributions(id, goal_id INTEGER, person_id INTEGER, amount REAL, date TEXT)
 
 Conventions:
 - Spending/expense totals use amount < 0; show them as ABS(amount) or SUM(ABS(amount)).
 - Income uses amount > 0.
 - Dates are ISO 'YYYY-MM-DD'. Use SQLite date funcs, e.g. strftime('%Y-%m', date), date('now', '-3 months').
 - Match text case-insensitively, e.g. lower(category) LIKE '%coffee%'.
+- For a person's money, JOIN people p ON p.id = t.person_id and match lower(p.name); "shared" means person_id IS NULL.
+- To split by person, GROUP BY person_id and LEFT JOIN people for the name (NULL name = Shared).
 `.trim();
 
 // Build the completion prompt: schema + question + strict output contract.
@@ -2272,19 +2686,22 @@ app.post('/api/query', async (req, res) => {
 
 app.get('/api/export/csv', (req, res) => {
   const { month } = req.query;
-  let rows;
-  if (month) {
-    rows = db.prepare(
-      "SELECT date, payee, category, amount, notes FROM transactions WHERE strftime('%Y-%m', date) = ? ORDER BY date DESC"
-    ).all(month);
-  } else {
-    rows = db.prepare(
-      'SELECT date, payee, category, amount, notes FROM transactions ORDER BY date DESC'
-    ).all();
-  }
+  // ?month=YYYY-MM and ?person=<id>|shared|me both optional.
+  const conds = [], params = [];
+  if (month) { conds.push("strftime('%Y-%m', t.date) = ?"); params.push(month); }
+  const pf = reqPersonFilter(req, 't.person_id');
+  if (pf) { conds.push(pf.sql); params.push(...pf.params); }
+  const rows = db.prepare(
+    `SELECT t.date, t.payee, t.category, t.amount, t.notes, p.name AS person
+     FROM transactions t LEFT JOIN people p ON p.id = t.person_id
+     ${conds.length ? 'WHERE ' + conds.join(' AND ') : ''} ORDER BY t.date DESC`
+  ).all(...params);
 
   const escape = v => {
     if (v == null) return '';
+    // Numbers (amounts) are data, not formulas: a leading '-' must survive or
+    // the file doesn't re-import (it came out as '-118.4 before).
+    if (typeof v === 'number') return String(v);
     let s = String(v);
     // SECURITY: defang spreadsheet formula injection. A field beginning with
     // = + - @ (or tab/CR) is interpreted as a formula by Excel/Sheets when the
@@ -2293,8 +2710,8 @@ app.get('/api/export/csv', (req, res) => {
     return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
   };
 
-  const header = 'Date,Payee,Category,Amount,Notes';
-  const lines  = rows.map(r => [r.date, r.payee, r.category, r.amount, r.notes].map(escape).join(','));
+  const header = 'Date,Payee,Category,Amount,Notes,Person';
+  const lines  = rows.map(r => [r.date, r.payee, r.category, r.amount, r.notes, r.person || 'Shared'].map(escape).join(','));
   const csv    = [header, ...lines].join('\r\n');
 
   const filename = month ? `transactions-${month}.csv` : 'transactions-all.csv';
@@ -2331,6 +2748,14 @@ app.post('/api/import/csv', upload.single('csvfile'), (req, res) => {
 
   if (records.length === 0) return res.json({ imported: 0, skipped: 0, errors: [] });
 
+  // Whose statement is this? A `person_id` form field applies to every row
+  // (default: whoever is importing); a Person column, where present and naming
+  // a known person or "Shared", wins per row. Rules can still reassign.
+  const batch = resolveRowPerson(req.body?.person_id);
+  if (batch.error) return res.status(400).json({ error: batch.error });
+  const batchPerson = batch.given ? batch.id : mePersonId(req);
+  const peopleByName = new Map(db.prepare('SELECT id, name FROM people').all().map(p => [p.name.toLowerCase(), p.id]));
+
   // Auto-detect column names (case-insensitive)
   const colMap = {};
   const firstRow = records[0];
@@ -2341,6 +2766,7 @@ app.post('/api/import/csv', upload.single('csvfile'), (req, res) => {
     else if (lower === 'category') colMap.category = col;
     else if (lower === 'amount' || lower === 'transaction amount') colMap.amount = col;
     else if (lower === 'notes' || lower === 'memo' || lower === 'note') colMap.notes = col;
+    else if (lower === 'person' || lower === 'owner' || lower === 'who') colMap.person = col;
   });
 
   if (!colMap.date || !colMap.amount) {
@@ -2351,7 +2777,7 @@ app.post('/api/import/csv', upload.single('csvfile'), (req, res) => {
   const errors = [];
 
   const insertStmt = db.prepare(
-    'INSERT INTO transactions (date, payee, category, amount, notes, source) VALUES (?, ?, ?, ?, ?, ?)'
+    'INSERT INTO transactions (date, payee, category, amount, notes, source, person_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
   );
   const checkStmt = db.prepare(
     'SELECT 1 FROM transactions WHERE date = ? AND lower(payee) = lower(?) AND amount = ? AND source = ?'
@@ -2394,7 +2820,11 @@ app.post('/api/import/csv', upload.single('csvfile'), (req, res) => {
         if (exists) { skipped++; return; }
 
         const resolved = applyRules({ payee, amount, notes, category });
-        insertStmt.run(isoDate, payee, resolved.category, amount, notes, 'import');
+        let personId = resolved.person_id !== undefined ? resolved.person_id : batchPerson;
+        const named = colMap.person ? String(row[colMap.person] || '').trim().toLowerCase() : '';
+        if (named === 'shared') personId = null;
+        else if (named && peopleByName.has(named)) personId = peopleByName.get(named);
+        insertStmt.run(isoDate, payee, resolved.category, amount, notes, 'import', personId);
         imported++;
       } catch (e) {
         errors.push({ row: i + 2, error: e.message });
@@ -2412,6 +2842,46 @@ app.post('/api/import/csv', upload.single('csvfile'), (req, res) => {
     res.status(500).json({ error: 'Import failed: ' + e.message });
   }
 });
+
+// ─── PEOPLE MIGRATION (once) ──────────────────────────────────────────────────
+// Until people existed every entry was the first admin's, so on first boot:
+// give each admin/member login a person, turn saved paychecks into people, hand
+// income from someone else's paycheck payee to them, and give everything else
+// (transactions, subscriptions, bills, money already in savings goals) to the
+// first admin. Runs once (marker 'people_v1'); later NULLs mean "Shared" on purpose.
+function migratePeople() {
+  if (db.prepare("SELECT 1 FROM app_settings WHERE key = 'people_v1'").get()) return;
+  db.transaction(() => {
+    db.prepare("SELECT id FROM users WHERE role IN ('admin', 'member') ORDER BY role = 'admin' DESC, id")
+      .all().forEach(u => ensurePersonForUser(u.id));
+    const owner = ownerPersonId();
+    const paychecks = loadPaychecks();
+    if (owner) {
+      const give = db.prepare(
+        'UPDATE transactions SET person_id = ? WHERE person_id IS NULL AND amount > 0 AND lower(payee) = lower(?)'
+      );
+      // Someone else's paycheck payee → their income. A payee the owner is also
+      // paid by (same employer) stays the owner's: history can't tell them apart.
+      const ownerPayees = new Set(paychecks.filter(p => p.person_id === owner).map(p => p.payee.toLowerCase()));
+      for (const p of paychecks) {
+        if (p.person_id !== owner && !ownerPayees.has(p.payee.toLowerCase())) give.run(p.person_id, p.payee);
+      }
+      for (const t of ['transactions', 'subscriptions', 'reminders']) {
+        db.prepare(`UPDATE ${t} SET person_id = ? WHERE person_id IS NULL`).run(owner);
+      }
+      db.prepare(`
+        INSERT INTO savings_contributions (goal_id, person_id, amount, date)
+        SELECT id, ?, saved_amount, date(created_at) FROM savings_goals
+        WHERE saved_amount > 0 AND id NOT IN (SELECT goal_id FROM savings_contributions)
+      `).run(owner);
+    }
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('people_v1', ?)")
+      .run(new Date().toISOString());
+  })();
+  const n = db.prepare('SELECT COUNT(*) AS c FROM people').get().c;
+  console.log(`[people] household set up: ${n} person(s); existing entries assigned`);
+}
+migratePeople();
 
 // ─── STARTUP ──────────────────────────────────────────────────────────────────
 
@@ -2435,7 +2905,7 @@ app.listen(PORT, () => {
   }
   try {
     const { startWorker } = require('./temporal/worker');
-    await startWorker({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptText });
+    await startWorker({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptText, splitByPerson });
     console.log('Temporal worker started and schedules registered.');
   } catch (err) {
     console.warn('Temporal worker not started — notifications will not fire.');

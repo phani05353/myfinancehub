@@ -64,6 +64,9 @@ test('member is denied config/destructive writes; admin allowed', () => {
     ['POST',   '/api/categories'],
     ['DELETE', '/api/categories/Groceries'],
     ['POST',   '/api/income/paychecks'],       // saved paychecks (logging income stays member)
+    ['POST',   '/api/people'],                 // managing household people
+    ['PUT',    '/api/people/2'],
+    ['DELETE', '/api/people/2'],
     ['PUT',    '/api/income/paychecks/ab12cd34'],
     ['DELETE', '/api/income/paychecks/ab12cd34'],
     ['POST',   '/api/subscriptions'],          // create sub (vs /pay)

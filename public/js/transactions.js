@@ -7,6 +7,7 @@ const transactionsModule = {
   async init() {
     this.page = 0;
     this.filters = {};
+    await loadPeople();
     await this.render();
   },
 
@@ -35,6 +36,7 @@ const transactionsModule = {
           </button>
         </div>
       </div>
+      <div id="tx-person-filter">${personFilterBar()}</div>
       <input type="file" id="ingest-file" accept="image/*" capture="environment" style="display:none">
 
       <div class="card tx-search-card">
@@ -88,8 +90,20 @@ const transactionsModule = {
       searchTimer = setTimeout(() => this.applyFilters(), 300);
     });
 
+    this.bindPersonChips();
     this.markPayday();
     await this.applyFilters();
+  },
+
+  // "Whose money" chips: picking one re-renders just the chips + the list.
+  bindPersonChips() {
+    bindPersonFilter(async () => {
+      const box = document.getElementById('tx-person-filter');
+      if (box) box.innerHTML = personFilterBar();
+      this.bindPersonChips();
+      this.page = 0;
+      await this.loadRows();
+    });
   },
 
   // Light up the income button when anyone's payday (from their saved paycheck)
@@ -153,7 +167,8 @@ const transactionsModule = {
       offset: this.page * this.pageSize,
       ...this.filters
     });
-    const { rows, total } = await api(`/api/transactions?${params}`);
+    const { rows, total } = await api(`/api/transactions?${params}${personQS('&')}`);
+    const multi = isMultiPerson();
     this.total = total;
 
     const tbody = document.getElementById('tx-body');
@@ -179,7 +194,7 @@ const transactionsModule = {
           ${payeeLogoHtml(r.payee, r.amount)}
           <div class="list-row-main">
             <div class="list-row-title">${escHtml(r.payee)}${reviewBadge}</div>
-            <div class="list-row-sub">${catBadge} <span style="color:var(--text-muted)">${fmtDate(r.date)}</span>${notes}</div>
+            <div class="list-row-sub">${multi ? personBadge(r.person_id) + ' ' : ''}${catBadge} <span style="color:var(--text-muted)">${fmtDate(r.date)}</span>${notes}</div>
           </div>
           <div class="list-row-trail">
             <div class="list-row-amount ${amtClass}" style="color:${amtColor}">${fmt(r.amount)}</div>
@@ -198,7 +213,7 @@ const transactionsModule = {
     if (pag) {
       const pages = Math.ceil(total / this.pageSize);
       pag.innerHTML = `
-        <span>${total} records · Page ${this.page + 1} of ${Math.max(1, pages)}</span>
+        <span>${total} records${getPersonFilter() !== 'all' ? ` · ${escHtml(personFilterLabel())}` : ''} · Page ${this.page + 1} of ${Math.max(1, pages)}</span>
         <button class="btn btn-ghost btn-sm" onclick="transactionsModule.prevPage()" ${this.page === 0 ? 'disabled' : ''}>← Prev</button>
         <button class="btn btn-ghost btn-sm" onclick="transactionsModule.nextPage()" ${(this.page + 1) * this.pageSize >= total ? 'disabled' : ''}>Next →</button>
       `;
@@ -212,7 +227,8 @@ const transactionsModule = {
     const today = new Date().toISOString().slice(0, 10);
     const [categories, payees] = await Promise.all([
       api('/api/categories').catch(() => []),
-      api('/api/payees').catch(() => [])
+      api('/api/payees').catch(() => []),
+      loadPeople()
     ]);
     openModal(`
       <h2>Add Transaction</h2>
@@ -249,6 +265,7 @@ const transactionsModule = {
             ${buildCategorySelect(categories, '')}
           </div>
         </div>
+        ${whoseFieldHtml(undefined)}
         <div class="form-group" style="margin-bottom:16px">
           <label>Notes</label>
           <textarea id="tx-notes" placeholder="Optional notes…"></textarea>
@@ -266,16 +283,23 @@ const transactionsModule = {
     `);
     document.getElementById('tx-form').onsubmit = e => { e.preventDefault(); this.submitAdd(); };
 
+    // "Whose" only counts once someone picks it (or a paycheck sets it); left
+    // alone, the server decides — a matching "Assign to person" rule, else me.
+    document.getElementById('tx-person')?.addEventListener('change', e => { e.target.dataset.touched = '1'; });
+
     // Picking "+ Income" fills a saved paycheck (whoever's payday is due, else
     // your own, else the first) into any field still empty.
     document.getElementById('type-income')?.addEventListener('click', async () => {
-      const [info, me] = await Promise.all([
-        api('/api/income/paychecks').catch(() => null),
-        api('/api/auth/me').catch(() => ({}))
-      ]);
-      const def = pickPaycheck(info?.paychecks, myEarnerName(me), new Date().toISOString().slice(0, 10))
+      const info = await api('/api/income/paychecks').catch(() => null);
+      // Someone else already picked in "Whose" → their paycheck first.
+      const chosen = readPersonSelect('tx-person');
+      const theirs = chosen != null && chosen !== myPersonId()
+        && (info?.paychecks || []).find(p => p.person_id === chosen);
+      const def = theirs || pickPaycheck(info?.paychecks, myPersonId(), new Date().toISOString().slice(0, 10))
         || info?.suggestion;
       if (!def) return;
+      // Whose income: the paycheck's person (a suggestion may be Shared/null).
+      setPersonSelect('tx-person', def.person_id);
       const payeeEl  = document.getElementById('tx-payee');
       const amountEl = document.getElementById('tx-amount');
       const sel      = document.getElementById('tx-category');
@@ -341,7 +365,9 @@ const transactionsModule = {
       payee: document.getElementById('tx-payee').value,
       amount: isExpense ? -Math.abs(rawAmount) : Math.abs(rawAmount),
       category: getTxCategory(),
-      notes: document.getElementById('tx-notes').value || null
+      notes: document.getElementById('tx-notes').value || null,
+      ...(document.getElementById('tx-person')?.dataset.touched
+        ? { person_id: readPersonSelect('tx-person') } : {})
     };
     try {
       // Include this device's push endpoint so the server can skip notifying us
@@ -371,24 +397,24 @@ const transactionsModule = {
   // Saving or adding a paycheck is admin-only (server 403s); anyone can log.
   async openIncomeModal(selectId) {
     const today = new Date().toISOString().slice(0, 10);
-    const [info, categories, payees, me] = await Promise.all([
+    const [info, categories, payees] = await Promise.all([
       api('/api/income/paychecks').catch(() => ({ paychecks: [], suggestion: null })),
       api('/api/categories').catch(() => []),
       api('/api/payees').catch(() => []),
-      api('/api/auth/me').catch(() => ({}))
+      loadPeople()
     ]);
     const paychecks = info.paychecks || [];
     const isAdmin   = document.body.dataset.role === 'admin';
-    const myName    = myEarnerName(me);
+    const multi     = isMultiPerson();
     const freqs     = { weekly: 'Weekly', biweekly: 'Every 2 weeks', monthly: 'Monthly' };
-    const pick      = paychecks.find(p => p.id === selectId) || pickPaycheck(paychecks, myName, today);
-    this._income = { paychecks, suggestion: info.suggestion, myName, today, categories, selected: null };
+    const pick      = paychecks.find(p => p.id === selectId) || pickPaycheck(paychecks, myPersonId(), today);
+    this._income = { paychecks, suggestion: info.suggestion, today, categories, selected: null };
 
-    const earners = [...new Set([myName, ...paychecks.map(p => p.earner)].filter(Boolean))];
     const chips = paychecks.map(p => `
       <button type="button" class="paycheck-chip" data-id="${escHtml(p.id)}"
         onclick="transactionsModule.selectPaycheck('${escHtml(p.id)}')">
         ${isPaydayDue(p, today) ? '<span class="paycheck-due" title="Payday"></span>' : ''}
+        <span class="person-dot" style="--pc:${safeColor(p.color)}"></span>
         <span class="paycheck-chip-name">${escHtml(p.earner)}</span>
         <span class="paycheck-chip-amt">${fmtCur(p.amount)}</span>
       </button>`).join('') + (isAdmin && paychecks.length ? `
@@ -426,21 +452,22 @@ const transactionsModule = {
           <label>Notes</label>
           <textarea id="inc-notes" placeholder="Optional notes…"></textarea>
         </div>
-        ${isAdmin ? `
+        ${multi || isAdmin ? `
         <div class="form-row">
+          ${multi ? `
           <div class="form-group">
-            <label>Whose paycheck</label>
-            <input type="text" id="inc-earner" placeholder="Name" maxlength="60"
-              list="earner-list" autocomplete="off">
-            <datalist id="earner-list">${earners.map(n => `<option value="${escHtml(n)}">`).join('')}</datalist>
-          </div>
+            <label for="inc-person">${isAdmin ? 'Whose paycheck' : 'Whose income'}</label>
+            ${personSelectHtml('inc-person', undefined, { includeShared: false })}
+          </div>` : ''}
+          ${isAdmin ? `
           <div class="form-group">
             <label>Paid</label>
             <select id="inc-frequency">
               ${Object.entries(freqs).map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}
             </select>
-          </div>
-        </div>
+          </div>` : ''}
+        </div>` : ''}
+        ${isAdmin ? `
         <div class="form-group" style="flex-direction:row;align-items:center;gap:10px;margin-bottom:20px">
           <input type="checkbox" id="inc-remember" style="width:auto;margin:0">
           <label for="inc-remember" id="inc-remember-label" style="margin:0;cursor:pointer">Remember this paycheck</label>
@@ -461,11 +488,11 @@ const transactionsModule = {
         document.getElementById('inc-payee').value.trim().toLowerCase() !== String(p.payee).toLowerCase() ||
         (getTxCategory() || '') !== (p.category || '') ||
         document.getElementById('inc-frequency').value !== p.frequency ||
-        document.getElementById('inc-earner').value.trim() !== p.earner;
+        this.incomePerson() !== p.person_id;
     };
     if (isAdmin) {
-      ['inc-amount', 'inc-payee', 'tx-category', 'inc-frequency', 'inc-earner'].forEach(id =>
-        document.getElementById(id)?.addEventListener('input', () => {
+      ['inc-amount', 'inc-payee', 'tx-category', 'inc-frequency', 'inc-person'].forEach(id =>
+        document.getElementById(id)?.addEventListener(id === 'inc-person' ? 'change' : 'input', () => {
           if (differs()) document.getElementById('inc-remember').checked = true;
           this.labelRemember();
         }));
@@ -494,7 +521,12 @@ const transactionsModule = {
     set('inc-payee', src.payee || '');
     set('inc-amount', src.amount ? Number(src.amount).toFixed(2) : '');
     set('inc-notes', src.notes || '');
-    set('inc-earner', p ? p.earner : (first ? st.myName : ''));
+    // Whose: the paycheck's person; a new one defaults to someone without a
+    // paycheck yet (first-ever: whoever got the last income), else me.
+    const unpaid = peopleList().find(x => !st.paychecks.some(pc => pc.person_id === x.id));
+    setPersonSelect('inc-person', p ? p.person_id
+      : first ? (src.person_id ?? myPersonId())
+      : (unpaid ? unpaid.id : myPersonId()));
     set('inc-frequency', src.frequency || 'weekly');
     const sel = document.getElementById('tx-category');
     if (sel) {
@@ -519,11 +551,19 @@ const transactionsModule = {
     }
   },
 
+  // Whose income the form logs: the person picker, else (one-person household)
+  // the selected paycheck's person, else me.
+  incomePerson() {
+    const v = readPersonSelect('inc-person');
+    if (v !== undefined) return v;
+    return this._income?.selected?.person_id ?? myPersonId();
+  },
+
   labelRemember() {
     const label = document.getElementById('inc-remember-label');
     if (!label) return;
-    const who = document.getElementById('inc-earner')?.value.trim();
-    label.textContent = who ? `Remember as ${who}'s paycheck` : 'Remember this paycheck';
+    const pid = this.incomePerson();
+    label.textContent = pid != null ? `Remember as ${personName(pid)}'s paycheck` : 'Remember this paycheck';
   },
 
   async submitIncome() {
@@ -534,11 +574,12 @@ const transactionsModule = {
       category: getTxCategory(),
       notes: document.getElementById('inc-notes').value || null
     };
+    const personId = this.incomePerson();
+    if (personId !== null) body.person_id = personId;
     const remember = document.getElementById('inc-remember')?.checked;
-    const earner = document.getElementById('inc-earner')?.value.trim();
-    if (remember && !earner) {
-      toast('Add whose paycheck this is, or untick "Remember"', 'error');
-      document.getElementById('inc-earner')?.focus();
+    if (remember && personId == null) {
+      toast('Pick whose paycheck this is, or untick "Remember"', 'error');
+      document.getElementById('inc-person')?.focus();
       return;
     }
     try {
@@ -548,12 +589,13 @@ const transactionsModule = {
 
       let msg = 'Income added';
       if (remember) {
-        const paycheck = { ...body, earner, frequency: document.getElementById('inc-frequency').value };
+        const { date, ...fields } = body;
+        const paycheck = { ...fields, person_id: personId, frequency: document.getElementById('inc-frequency').value };
         const sel = this._income?.selected;
         try {
           await api(sel ? `/api/income/paychecks/${encodeURIComponent(sel.id)}` : '/api/income/paychecks',
                     { method: sel ? 'PUT' : 'POST', body: paycheck });
-          msg = `Income added · ${earner}'s paycheck saved`;
+          msg = `Income added · ${personName(personId)}'s paycheck saved`;
         } catch (e) {
           msg = null;
           toast(`Income added, but the paycheck wasn't saved: ${e.message}`, 'error');
@@ -607,7 +649,8 @@ const transactionsModule = {
     const [row, categories, payees] = await Promise.all([
       api(`/api/transactions/${id}`).catch(() => null),
       api('/api/categories').catch(() => []),
-      api('/api/payees').catch(() => [])
+      api('/api/payees').catch(() => []),
+      loadPeople()
     ]);
     if (!row) return;
 
@@ -647,6 +690,7 @@ const transactionsModule = {
             ${buildCategorySelect(categories, row.category || '')}
           </div>
         </div>
+        ${whoseFieldHtml(row.person_id ?? null)}
         <div class="form-group" style="margin-bottom:16px">
           <label>Notes</label>
           <textarea id="tx-notes">${escHtml(row.notes || '')}</textarea>
@@ -672,7 +716,8 @@ const transactionsModule = {
       payee: document.getElementById('tx-payee').value,
       amount: isExpense ? -Math.abs(rawAmount) : Math.abs(rawAmount),
       category: getTxCategory(),
-      notes: document.getElementById('tx-notes').value || null
+      notes: document.getElementById('tx-notes').value || null,
+      person_id: readPersonSelect('tx-person')
     };
     try {
       await api(`/api/transactions/${id}`, { method: 'PUT', body });
@@ -992,14 +1037,30 @@ function duePaychecks(paychecks, today) {
     .sort((a, b) => a.next_date.localeCompare(b.next_date));
 }
 
-// The name the signed-in person goes by, to find their own paycheck.
-function myEarnerName(me) {
-  return (me?.display_name || String(me?.username || '').split('@')[0] || '').trim();
+// Which paycheck to offer first: the most overdue payday, else your own, else the first saved.
+function pickPaycheck(paychecks, myPid, today) {
+  const list = paychecks || [];
+  const mine = myPid != null && list.find(p => p.person_id === myPid);
+  return duePaychecks(list, today)[0] || mine || list[0] || null;
 }
 
-// Which paycheck to offer first: the most overdue payday, else your own, else the first saved.
-function pickPaycheck(paychecks, myName, today) {
-  const list = paychecks || [];
-  const mine = myName && list.find(p => p.earner.toLowerCase() === myName.toLowerCase());
-  return duePaychecks(list, today)[0] || mine || list[0] || null;
+// ── Household people on transactions ─────────────────────────────────────────
+// The "Whose" field on the add/edit forms. `selected`: undefined = me, null =
+// Shared. One-person households don't see it (person_id is then left out of
+// the body, so the server keeps its default / the row's current owner).
+function whoseFieldHtml(selected) {
+  if (!isMultiPerson()) return '';
+  return `
+        <div class="form-group" style="margin-bottom:16px">
+          <label for="tx-person">Whose</label>
+          ${personSelectHtml('tx-person', selected)}
+        </div>`;
+}
+
+// Point a person <select> at a person id (null = Shared) if that option exists.
+function setPersonSelect(selectId, personId) {
+  const el = document.getElementById(selectId);
+  if (!el || personId === undefined) return;
+  const v = personId === null ? 'shared' : String(personId);
+  if (Array.from(el.options).some(o => o.value === v)) { el.value = v; el.dataset.touched = '1'; }
 }

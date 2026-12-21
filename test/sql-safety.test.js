@@ -181,3 +181,14 @@ test('rejects pragma_* table-valued functions smuggled in via a comma join', () 
     assert.throws(() => validateReadonlySql(q), /not allowed|may only read/, q);
   }
 });
+
+test('household people: per-person questions may join people, but never users', () => {
+  const out = validateReadonlySql(
+    "SELECT p.name, SUM(t.amount) FROM transactions t LEFT JOIN people p ON p.id = t.person_id WHERE t.amount > 0 GROUP BY t.person_id"
+  );
+  assert.match(out, /^SELECT/i);
+  assert.ok(validateReadonlySql('SELECT person_id, SUM(amount) FROM savings_contributions GROUP BY person_id'));
+  assert.throws(() => validateReadonlySql(
+    'SELECT u.email FROM people p JOIN users u ON u.id = p.user_id'
+  ), /not allowed|may only read/i);
+});
