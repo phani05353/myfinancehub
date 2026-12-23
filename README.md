@@ -79,8 +79,6 @@ Two sources fire pushes — **scheduled** alerts from Temporal workflows, and **
 | Daily, 9 PM | 📊 Daily recap — what you spent today |
 | Sunday, 6 PM | 💡 Weekly insights digest |
 | 1st of month, 8 AM | 📅 Month-end close — spent, income, net, top category for the prior month |
-| Daily, 3 AM | 💾 Verified SQLite backup (silent on success; pushes only on failure) |
-| Sunday, 4 AM | 🚨 Database integrity check (pushes only on corruption) |
 | Every 3 days, 4 AM | 🧹 Prune push subscriptions stale > 30 days |
 
 **Event-driven (real-time, fanned out via web-push):**
@@ -104,12 +102,8 @@ All notifications skip silently when there's nothing to say — no notification 
 - Workflow IDs are derived from trip-start date, so duplicate detection is idempotent — the same trip never gets tracked twice
 
 ### Reliability
-- **Online SQLite backups** every night at 3 AM using SQLite's `db.backup()` API — safe while the app keeps reading/writing
-- Each backup is **verified immediately** with `PRAGMA integrity_check` on the copy; corrupted backups are deleted and the workflow fails loudly so Temporal retries surface the issue
-- **14-day retention** — older backups pruned automatically
-- **Weekly integrity check** (Sunday 4 AM) runs `PRAGMA integrity_check` on the live DB and pushes a CRITICAL alert to every subscribed device with the diagnosis and the latest available backup name if corruption is detected
+- **Backups and health checks run in the homelab** ([home-lab-utils](https://github.com/phani05353/home-lab-utils/blob/main/docs/postgres-maintenance.md)): a nightly verified `pg_dump` of every database on the shared Postgres, and a weekly health check that includes a test restore. Failures push a card
 - **Push subscription self-cleanup** — dead endpoints are removed live on 404/410; the every-3-days cleanup workflow handles the long-tail rot (uninstalled PWAs, revoked permissions, silent devices) by pruning subscriptions whose `last_seen` is older than 30 days
-- Backups live in `data/backups/` next to `finance.db` — same bind mount, preserved across deploys
 
 ### Year in Review
 - Year picker auto-populated from years with transaction data
@@ -176,7 +170,7 @@ All notifications skip silently when there's nothing to say — no notification 
 |---|---|
 | Runtime | Node.js 20 (Debian slim) |
 | Web framework | Express |
-| Database | SQLite via `better-sqlite3` |
+| Database | PostgreSQL 16 via `pg` (tests: in-process Postgres with PGlite) |
 | Auth | Authentik SSO via `openid-client` (OIDC) + `express-session` |
 | Charts | Chart.js 4 |
 | File uploads | `multer` |
@@ -192,7 +186,7 @@ All notifications skip silently when there's nothing to say — no notification 
 
 ### Local (Node.js)
 
-**Prerequisites:** Node.js 20+ and pnpm (via `corepack enable` — the version is pinned in `package.json`).
+**Prerequisites:** Node.js 20+, pnpm (via `corepack enable` — the version is pinned in `package.json`) and a PostgreSQL 16 database. Set `FINANCE_DATABASE_URL` in `.env`, plus `ALLOW_EMPTY_DB=1` for the first start; the tables are created then.
 
 ```bash
 pnpm install
@@ -212,7 +206,7 @@ The `deploy.sh` script brings up **two containers** on a private docker network 
 finance-hub/
 ├── deploy.sh             ← this script
 ├── myfinancehub/         ← git repo (auto-cloned on first run)
-├── container-data/       ← SQLite DB        (preserved across deploys)
+├── container-data/       ← pre-Postgres SQLite file (imported once, kept as a rollback copy)
 └── container-receipts/   ← receipt files    (preserved across deploys)
 ```
 
@@ -239,7 +233,16 @@ Re-run `./deploy.sh` any time to pull the latest code and rebuild — data is pr
 - `:3090` — the app
 - `:8090` — Temporal Web UI (workflows, schedules, history)
 
-VAPID keys are generated and persisted in the SQLite DB on first boot — no manual setup.
+VAPID keys are generated and persisted in the database on first boot — no manual setup.
+
+### Database (shared Postgres)
+
+The data lives in the `finance` database on the homelab's shared Postgres (`homelab-shared-db`). home-lab-utils creates the database and two roles from the `FINANCE_PG_PASSWORD` and `FINANCE_RO_PG_PASSWORD` secrets; set the **same** values here. `finance` owns the tables; `finance_ro` can only read the tables the Ask feature may see.
+
+- Before the deploy touches the running app it checks both logins, and that every value in the SQLite file fits Postgres ([db/check-sqlite.js](db/check-sqlite.js)). If not, it stops and the old app keeps running. Afterwards it waits for `/health` and fails if the new app never answers. Deploy home-lab-utils first: it creates the database.
+- **Moving from SQLite is automatic.** The first start on an empty database copies `container-data/finance.db` in one transaction, checks the row counts and the total of all amounts, and refuses to start if they differ. It also refuses an empty database with no SQLite file, which usually means the data folder is not mounted (`ALLOW_EMPTY_DB=1` for a new install). The SQLite file is only read. Everyone signs in once more.
+- **Going back:** deploy the last commit before the move. It uses the untouched SQLite file, so anything entered since the move is missing there. The reverse also holds: what you enter in SQLite after going back is **not** picked up when you move to Postgres again, unless you import again as below.
+- **Importing again** (only if nothing worth keeping was entered since): stop the app, drop and recreate the `finance` database, start the app.
 
 ---
 
@@ -320,7 +323,7 @@ To stop notifications on a device: open Edit Profile → tap **Disable**. The su
 Open **http://your-homelab-ip:8090** to see the Temporal Web UI.
 
 - **Workflows tab** — every run (succeeded / failed / running), full input/output, retry attempts, per-activity timing. This includes the event-driven `sendPushWorkflow` runs that fire on each transaction add and the per-trip `tripDetectionWorkflow` runs spawned by the daily scanner.
-- **Schedules tab** — eleven cron jobs registered automatically by the worker on startup:
+- **Schedules tab** — ten cron jobs registered automatically by the worker on startup:
   - `bills-daily` (08:00 daily)
   - `price-hikes-daily` (09:00 daily)
   - `budget-threshold-daily` (20:00 daily)
@@ -329,8 +332,6 @@ Open **http://your-homelab-ip:8090** to see the Temporal Web UI.
   - `weekly-insights` (Sunday 18:00)
   - `month-end-close` (1st of month, 08:00)
   - `trip-detection` (06:00 daily)
-  - `daily-backup` (03:00 daily)
-  - `weekly-integrity-check` (Sunday 04:00)
   - `push-cleanup` (every 3 days, 04:00)
 - **Trigger Immediately** — useful to test a workflow without waiting for its cron. Each schedule has a button on its detail page.
 
@@ -348,7 +349,11 @@ myfinancehub/
 │   ├── workflows.js          # Workflow definitions (deterministic, no I/O)
 │   └── worker.js             # Worker + schedule registration
 ├── db/
-│   └── schema.sql            # Database schema (auto-applied on startup)
+│   ├── schema.pg.sql         # Database schema (auto-applied on startup)
+│   ├── pg.js                 # Async Postgres access (prepare/get/all/run, transactions)
+│   ├── import-sqlite.js      # One-time copy of the old SQLite data
+│   ├── check-sqlite.js       # Finds values in it that Postgres cannot take
+│   └── schema.sql            # The old SQLite schema (only used to test the import)
 ├── public/
 │   ├── index.html            # SPA shell
 │   ├── manifest.json         # PWA manifest
@@ -366,8 +371,7 @@ myfinancehub/
 │       └── import.js
 ├── scripts/
 │   └── generate-icons.py     # Regenerates PWA icons from the homepage logo design
-├── data/                     # SQLite database (gitignored)
-│   └── backups/              # Nightly verified backups (14-day retention)
+├── data/                     # Pre-Postgres SQLite file, if any (gitignored)
 ├── uploads/receipts/         # Receipt files (gitignored)
 ├── deploy.sh                 # Two-container homelab deploy
 ├── Dockerfile                # Debian slim for Temporal SDK compatibility
@@ -529,7 +533,12 @@ Every chart and report above (and `/api/transactions`, `/api/transactions/summar
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `3000` | Port the server listens on |
-| `SESSION_SECRET` | auto-generated | Signs session cookies. Auto-persisted in SQLite on first boot. |
+| `SESSION_SECRET` | auto-generated | Signs session cookies. Auto-persisted in the database on first boot. |
+| `FINANCE_PG_PASSWORD` | — | Password of the `finance` role on `homelab-shared-db`. Required unless `FINANCE_DATABASE_URL` is set. |
+| `FINANCE_RO_PG_PASSWORD` | — | Password of the read-only `finance_ro` role. Ask, the weekly digest and the agent summary need it. |
+| `FINANCE_PG_HOST` | `homelab-shared-db` | Postgres host for the two passwords above |
+| `ALLOW_EMPTY_DB` | — | Set to `1` for the first start of a new install (empty database, no SQLite file to import) |
+| `FINANCE_DATABASE_URL`, `FINANCE_RO_DATABASE_URL` | — | Full connection URLs, instead of the passwords (local development) |
 | `TEMPORAL_ADDRESS` | `localhost:7233` | gRPC address of the Temporal server |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
 | `TEMPORAL_DISABLED` | — | Set to `1` to skip starting the worker entirely |
@@ -576,14 +585,15 @@ The **Ask** view lets you ask plain-English questions about your finances ("how
 much did I spend on coffee since March?"). A local
 [oMLX](https://github.com/jundot/omlx)
 model translates the question into a **single read-only `SELECT`**, which the
-server validates and runs against a **read-only** SQLite connection — writes and
-multi-statement injection are rejected and SQLite itself refuses any write. The
+server validates and runs against a **read-only** Postgres role — writes and
+multi-statement injection are rejected, and Postgres itself refuses any write or
+any table the feature may not see. The
 answer is shown as a one-line summary, a results table, and (when the shape is
 numeric) a chart. Your data never leaves the homelab. If oMLX is unreachable the
 view degrades gracefully with a clear message (`Is oMLX running?` — check
 `server.host` and the API key first); same when `NLQUERY_ENABLED=0`.
 
-VAPID public/private keys are generated on first boot and persisted in the SQLite DB. You don't need to set them as env vars.
+VAPID public/private keys are generated on first boot and persisted in the database. You don't need to set them as env vars.
 
 ---
 

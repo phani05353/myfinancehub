@@ -68,3 +68,13 @@ test('migration carries over nothing unusable (or without a person to give it to
   assert.deepEqual(migrateLegacyDefault('garbage', 1), []);
   assert.deepEqual(migrateLegacyDefault(JSON.stringify({ payee: 'Acme', amount: -1 }), 1), []);
 });
+
+test('next payday: weekly, biweekly, month ends, impossible and missing dates', () => {
+  const { nextPayday } = require('../lib/paychecks');
+  assert.equal(nextPayday('2026-12-28', 'weekly'), '2027-01-04');
+  assert.equal(nextPayday('2026-01-01 10:00:00', 'biweekly'), '2026-01-15');
+  assert.equal(nextPayday('2026-01-31', 'monthly'), '2026-02-28');
+  assert.equal(nextPayday('2026-12-31', 'monthly'), '2027-01-31');
+  assert.equal(nextPayday('2026-02-31', 'weekly'), '2026-03-10'); // stored as typed: rolls over
+  assert.equal(nextPayday(null, 'weekly'), null);
+});

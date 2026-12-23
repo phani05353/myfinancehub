@@ -192,3 +192,32 @@ test('household people: per-person questions may join people, but never users', 
     'SELECT u.email FROM people p JOIN users u ON u.id = p.user_id'
   ), /not allowed|may only read/i);
 });
+
+// ── Postgres specifics ────────────────────────────────────────────────────────
+
+test('EXTRACT(… FROM date) is a function, not a table read', () => {
+  assert.match(validateReadonlySql("SELECT EXTRACT(YEAR FROM date::date) AS y, SUM(amount) FROM transactions GROUP BY y"), /LIMIT/);
+  assert.throws(() => validateReadonlySql('SELECT EXTRACT(YEAR FROM created_at::date) FROM users'), /not allowed/);
+  assert.throws(() => validateReadonlySql('SELECT EXTRACT(YEAR FROM date::date) FROM session_log'), /only read these tables/);
+});
+
+test('words like "call" are fine inside a string, not as SQL', () => {
+  assert.ok(validateReadonlySql("SELECT * FROM transactions WHERE lower(payee) LIKE '%call%' OR payee = 'set'"));
+  assert.throws(() => validateReadonlySql('SELECT 1 FROM transactions, LOCK'), /LOCK/);
+});
+
+test('quoting that could hide something from the scan is refused', () => {
+  for (const q of [
+    `SELECT U&"\\0073et\\005fconfig"('statement_timeout','0',false)`,
+    "SELECT $$'$$, value FROM app_settings WHERE key = $$'$$",
+    "SELECT E'\\'', value FROM app_settings WHERE '' = E'\\''",
+    "SELECT U&'\\0061' FROM transactions",
+  ]) assert.throws(() => validateReadonlySql(q), /quoting|not allowed/, q);
+  assert.ok(validateReadonlySql("SELECT * FROM transactions WHERE notes LIKE '%$5%'"));
+});
+
+test('server-side functions that run a query or change settings are refused', () => {
+  for (const f of ["query_to_xml('select 1',true,true,'')", 'pg_sleep(9)', "set_config('a','b',false)", "current_setting('a')", "dblink('x','y')"]) {
+    assert.throws(() => validateReadonlySql(`SELECT ${f} FROM transactions`), /not allowed/, f);
+  }
+});

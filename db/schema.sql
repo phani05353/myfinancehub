@@ -1,3 +1,5 @@
+-- The SQLite schema used before the move to Postgres. No longer applied by the
+-- app: test/pg-adapter.test.js builds an old database from it to test the import.
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 

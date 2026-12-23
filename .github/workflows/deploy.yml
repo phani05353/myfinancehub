@@ -52,6 +52,10 @@ jobs:
       # hand-editing on the host. MUST equal home-lab-utils' FINANCE_AGENT_TOKEN
       # secret. Unset → skipped below → the endpoint stays disabled (503).
       AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+      # The finance database on homelab-shared-db. Repo SECRETS that MUST equal
+      # home-lab-utils' secrets of the same names (its deploy creates the roles).
+      FINANCE_PG_PASSWORD: ${{ secrets.FINANCE_PG_PASSWORD }}
+      FINANCE_RO_PG_PASSWORD: ${{ secrets.FINANCE_RO_PG_PASSWORD }}
       # Worker peer watch (temporal/peer-watch.js): the finance worker reports
       # what it sees of EVERY homelab Temporal worker to the homelab dashboard,
       # which pushes one PWA alert per outage. NOTIFY_HUB_URL is a repo var
@@ -68,6 +72,42 @@ jobs:
       HUB_DOWN_ALERT_AFTER: ${{ vars.HUB_DOWN_ALERT_AFTER }}
       HUB_DOWN_EMAIL_ENABLED: ${{ vars.HUB_DOWN_EMAIL_ENABLED }}
     steps:
+      - uses: actions/checkout@v4   # for db/check-sqlite.js below; deploy.sh pulls its own copy
+
+      # The app cannot start without its database, and deploy.sh stops the old
+      # container before starting the new one. So prove both logins work first:
+      # if home-lab-utils has not created the database yet, fail here and leave
+      # the running app alone.
+      - name: Check the finance database is ready
+        run: |
+          for pair in "finance:FINANCE_PG_PASSWORD" "finance_ro:FINANCE_RO_PG_PASSWORD"; do
+            role="${pair%%:*}"; key="${pair#*:}"
+            if [ -z "${!key}" ]; then echo "::error::secret $key is not set"; exit 1; fi
+            # -h by container name, not localhost: the image trusts localhost
+            # without a password, and the password is part of what we check.
+            if ! PGPASSWORD="${!key}" docker exec -e PGPASSWORD homelab-shared-db \
+                 psql -h homelab-shared-db -U "$role" -d finance -tAc 'SELECT 1' >/dev/null; then
+              echo "::error::cannot log in to the finance database as $role. Deploy home-lab-utils first (it creates the database and roles)."
+              exit 1
+            fi
+          done
+          echo "finance database reachable as finance and finance_ro"
+
+      # First deploy on Postgres only: the new app imports the old SQLite file when
+      # it starts. Check that every value will fit while the old app still runs
+      # (its container has better-sqlite3 and the live file). Prints row ids and
+      # columns only, never values: this log is public.
+      - name: Check the SQLite data can be imported
+        run: |
+          imported=$(PGPASSWORD="$FINANCE_PG_PASSWORD" docker exec -e PGPASSWORD homelab-shared-db \
+            psql -h homelab-shared-db -U finance -d finance -tAc \
+            "SELECT 1 FROM app_settings WHERE key = 'sqlite_imported'" 2>/dev/null || true)
+          if [ "$imported" = "1" ]; then echo "already imported"; exit 0; fi
+          if ! docker ps --format '{{.Names}}' | grep -qx home-finance; then
+            echo "::warning::home-finance is not running, so the SQLite file was not checked"; exit 0
+          fi
+          docker exec -i home-finance node - /app/data/finance.db < db/check-sqlite.js
+
       - name: Sync GitHub-managed vars into finance.env
         run: |
           ENV_FILE="/home/phanikumar/finance-hub/finance.env"
@@ -83,6 +123,7 @@ jobs:
                      NLQUERY_ENABLED \
                      OLLAMA_BASE_URL OLLAMA_MODEL OLLAMA_TIMEOUT_MS LLM_URL \
                      AGENT_TOKEN \
+                     FINANCE_PG_PASSWORD FINANCE_RO_PG_PASSWORD \
                      NOTIFY_HUB_URL NOTIFY_INGEST_TOKEN PEER_WATCH_ENABLED PEER_WATCH_INTERVAL_SECONDS \
                      HUB_DOWN_ALERT_AFTER HUB_DOWN_EMAIL_ENABLED; do
             val="${!key}"
@@ -93,3 +134,16 @@ jobs:
 
       - name: Run deploy script
         run: /home/phanikumar/finance-hub/deploy.sh
+
+      # deploy.sh only shows that the container was started. The app exits when its
+      # database or the import fails, so wait until it really answers.
+      - name: Wait for the app to be healthy
+        run: |
+          for i in $(seq 1 45); do
+            if docker exec home-finance wget -qO- http://localhost:3000/health >/dev/null 2>&1; then
+              echo "healthy after about $((i * 2))s"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::the app is not answering. On the server run: docker logs --tail 50 home-finance"
+          exit 1
