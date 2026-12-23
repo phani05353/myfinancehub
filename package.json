@@ -15,14 +15,19 @@
     "@temporalio/worker": "^1.24.0",
     "@temporalio/workflow": "^1.24.0",
     "better-sqlite3": "^12.11.1",
-    "better-sqlite3-session-store": "^0.1.0",
+    "connect-pg-simple": "10.0.0",
     "csv-parse": "^7.0.2",
     "dotenv": "^17.4.2",
     "express": "^4.22.3",
     "express-session": "^1.19.0",
     "multer": "^2.4.0",
     "openid-client": "^5.7.1",
+    "pg": "^8.23.1",
     "tesseract.js": "^5.1.1",
     "web-push": "^3.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.2",
+    "acorn": "8.18.0"
   }
 }

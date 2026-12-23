@@ -57,9 +57,9 @@ test('?person= filter: everyone, shared, an id, me', () => {
 });
 
 test('?person= filter never widens to everyone on bad input', () => {
-  assert.deepEqual(personFilter('me'), { sql: '0', params: [] });
-  assert.deepEqual(personFilter('bob'), { sql: '0', params: [] });
-  assert.deepEqual(personFilter('1 OR 1=1'), { sql: '0', params: [] });
+  assert.deepEqual(personFilter('me'), { sql: 'FALSE', params: [] });
+  assert.deepEqual(personFilter('bob'), { sql: 'FALSE', params: [] });
+  assert.deepEqual(personFilter('1 OR 1=1'), { sql: 'FALSE', params: [] });
 });
 
 test('a login-linked person is named from the display name, else the username', () => {

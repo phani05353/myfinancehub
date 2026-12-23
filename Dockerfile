@@ -9,11 +9,12 @@
 #     --name home-finance \
 #     --restart unless-stopped \
 #     -p 3000:3000 \
-#     -v /your/data/path:/app/data \
+#     -e FINANCE_DATABASE_URL=postgres://finance:<password>@<host>:5432/finance \
 #     home-finance
 #
 # Then open http://your-homelab-ip:3000
-# All data lives in /your/data/path/finance.db — back that up.
+# All data lives in that Postgres database (db/schema.pg.sql is applied on start).
+# /app/data only holds the pre-Postgres SQLite file, imported once if present.
 #
 # Base image is Debian slim (not Alpine) because @temporalio/worker ships
 # prebuilt binaries for glibc only.

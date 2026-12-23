@@ -7,11 +7,15 @@ services:
     ports:
       - "3000:3000"
     volumes:
-      - ./data:/app/data        # SQLite DB — survives rebuilds
+      - ./data:/app/data        # pre-Postgres SQLite file, imported once if present
       - ./uploads:/app/uploads  # Temp upload staging
     environment:
       - NODE_ENV=production
       - PORT=3000
+      # "Ask" also needs a read-only finance_ro role and FINANCE_RO_DATABASE_URL.
+      - FINANCE_DATABASE_URL=postgres://finance:${FINANCE_PG_PASSWORD:?set FINANCE_PG_PASSWORD in .env}@db:5432/finance
+      # A new install starts empty; remove once ./data/finance.db is to be imported
+      - ALLOW_EMPTY_DB=1
       # Optional — auto-generated and persisted in the DB if not set
       - SESSION_SECRET=${SESSION_SECRET:-}
       # Authentik OIDC — login is delegated to the self-hosted Authentik instance.
@@ -28,6 +32,8 @@ services:
       - TEMPORAL_ADDRESS=temporal:7233
       - TEMPORAL_NAMESPACE=default
     depends_on:
+      db:
+        condition: service_healthy
       temporal:
         condition: service_healthy
     restart: unless-stopped
@@ -36,6 +42,22 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  db:
+    image: postgres:16-alpine
+    container_name: home-finance-db
+    environment:
+      - POSTGRES_USER=finance
+      - POSTGRES_DB=finance
+      - POSTGRES_PASSWORD=${FINANCE_PG_PASSWORD:?set FINANCE_PG_PASSWORD in .env}
+    volumes:
+      - finance-db:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "finance", "-d", "finance"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   # Temporal dev server — single binary, SQLite-backed.
   # Web UI for workflows, schedules, history → http://localhost:8233
@@ -61,3 +83,6 @@ services:
       timeout: 5s
       retries: 20
       start_period: 60s
+
+volumes:
+  finance-db:

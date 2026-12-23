@@ -3,12 +3,8 @@
 
 const fs       = require('fs');
 const path     = require('path');
-const Database = require('better-sqlite3');
 const { monthlyReportHtml, monthlyReportSubject } = require('./email-template');
 
-const DATA_DIR     = path.join(__dirname, '..', 'data');
-const DB_PATH      = path.join(DATA_DIR, 'finance.db');
-const BACKUP_DIR   = path.join(DATA_DIR, 'backups');
 const RECEIPTS_DIR = path.join(__dirname, '..', 'uploads', 'receipts');
 
 // Local LLM (oMLX, OpenAI-compatible /v1/chat/completions). Configurable via env
@@ -38,40 +34,40 @@ async function callLlmJson({ model, prompt, images }) {
   });
 }
 
-// splitByPerson(db, where, params) → per-person income/expenses (server.js).
+// splitByPerson(db, where, params) → per-person income/expenses (server.js, async).
 module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptText, splitByPerson = () => [] }) => ({
 
   // ── Bills ──────────────────────────────────────────────────────────────────
   async findDueBills(daysAhead = 1) {
-    return db.prepare(`
+    return await db.prepare(`
       SELECT id, title, due_date, amount, category
       FROM reminders
       WHERE paid = 0
-        AND due_date BETWEEN date('now') AND date('now', '+' || ? || ' days')
+        AND due_date BETWEEN sl_date() AND sl_date('+' || ? || ' days')
       ORDER BY due_date ASC
     `).all(daysAhead);
   },
 
   async findOverdueBills() {
-    return db.prepare(`
+    return await db.prepare(`
       SELECT id, title, due_date, amount, category
       FROM reminders
-      WHERE paid = 0 AND due_date < date('now')
+      WHERE paid = 0 AND due_date < sl_date()
       ORDER BY due_date ASC
     `).all();
   },
 
   // ── Price hikes (reuses the same logic as the dashboard endpoint) ──────────
   async findPriceHikes() {
-    const subs = db.prepare('SELECT * FROM subscriptions WHERE active = 1').all();
+    const subs = await db.prepare('SELECT * FROM subscriptions WHERE active = 1').all();
     const alerts = [];
     for (const s of subs) {
       const matchName = (s.payee && s.payee.trim()) || s.name;
       if (!matchName) continue;
-      const txs = db.prepare(`
+      const txs = await db.prepare(`
         SELECT amount, date FROM transactions
         WHERE amount < 0 AND lower(payee) = lower(?)
-          AND date >= date('now', '-90 days')
+          AND date >= sl_date('-90 days')
         ORDER BY date DESC LIMIT 2
       `).all(matchName);
       if (!txs.length) continue;
@@ -96,12 +92,12 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // ── Budget at 90% threshold ────────────────────────────────────────────────
   async findBudgetAlerts() {
     const month = new Date().toISOString().slice(0, 7);
-    const rows = db.prepare(`
+    const rows = await db.prepare(`
       SELECT b.category, b.amount AS budget, COALESCE(SUM(ABS(t.amount)), 0) AS spent
       FROM budgets b
       LEFT JOIN transactions t
         ON lower(t.category) = lower(b.category)
-        AND strftime('%Y-%m', t.date) = ?
+        AND left(t.date, 7) = ?
         AND t.amount < 0
       GROUP BY b.id
     `).all(month);
@@ -120,7 +116,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   //   - nudge:   active, unfunded-this-period goals that just want a gentle
   //              "contribute something" reminder
   async findSavingsNudges() {
-    const goals = db.prepare(
+    const goals = await db.prepare(
       'SELECT * FROM savings_goals WHERE active = 1'
     ).all();
     if (goals.length === 0) return { reached: [], behind: [], nudge: [] };
@@ -167,7 +163,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // ── Daily spending recap ───────────────────────────────────────────────────
   async computeDailyRecap() {
     const today = new Date().toISOString().slice(0, 10);
-    const rows = db.prepare(`
+    const rows = await db.prepare(`
       SELECT payee, amount FROM transactions
       WHERE date = ? AND amount < 0
     `).all(today);
@@ -180,14 +176,14 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     const insights = [];
 
     // Last 7 days vs prior 7 days
-    const last7 = db.prepare(`
+    const last7 = (await db.prepare(`
       SELECT COALESCE(SUM(ABS(amount)), 0) AS total FROM transactions
-      WHERE amount < 0 AND date >= date('now', '-7 days')
-    `).get().total;
-    const prior7 = db.prepare(`
+      WHERE amount < 0 AND date >= sl_date('-7 days')
+    `).get()).total;
+    const prior7 = (await db.prepare(`
       SELECT COALESCE(SUM(ABS(amount)), 0) AS total FROM transactions
-      WHERE amount < 0 AND date >= date('now', '-14 days') AND date < date('now', '-7 days')
-    `).get().total;
+      WHERE amount < 0 AND date >= sl_date('-14 days') AND date < sl_date('-7 days')
+    `).get()).total;
     if (prior7 > 20) {
       const pct = ((last7 - prior7) / prior7) * 100;
       if (Math.abs(pct) >= 10) {
@@ -196,10 +192,10 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     }
 
     // Top category this week
-    const topCat = db.prepare(`
+    const topCat = await db.prepare(`
       SELECT COALESCE(category, 'Uncategorized') AS cat, SUM(ABS(amount)) AS total
       FROM transactions
-      WHERE amount < 0 AND date >= date('now', '-7 days')
+      WHERE amount < 0 AND date >= sl_date('-7 days')
       GROUP BY cat ORDER BY total DESC LIMIT 1
     `).get();
     if (topCat) {
@@ -207,10 +203,10 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     }
 
     // Most-frequent merchant this week
-    const topMerchant = db.prepare(`
-      SELECT payee, COUNT(*) AS cnt, SUM(ABS(amount)) AS total
+    const topMerchant = await db.prepare(`
+      SELECT MIN(payee) AS payee, COUNT(*) AS cnt, SUM(ABS(amount)) AS total
       FROM transactions
-      WHERE amount < 0 AND date >= date('now', '-7 days') AND payee IS NOT NULL
+      WHERE amount < 0 AND date >= sl_date('-7 days') AND payee IS NOT NULL
       GROUP BY lower(payee) ORDER BY cnt DESC LIMIT 1
     `).get();
     if (topMerchant && topMerchant.cnt >= 3) {
@@ -222,26 +218,26 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
 
   // ── Month-end close ────────────────────────────────────────────────────────
   // Computes totals for the PREVIOUS calendar month. Resolves "previous month"
-  // via SQL (date('now', '-1 day')) so it stays correct regardless of when
+  // via SQL (sl_date('-1 day')) so it stays correct regardless of when
   // exactly on the 1st the schedule fires.
   async computeMonthEndSummary() {
-    const prev = db.prepare(
-      "SELECT strftime('%Y-%m', date('now', '-1 day')) AS m"
-    ).get().m;
+    const prev = (await db.prepare(
+      "SELECT left(sl_date('-1 day'), 7) AS m"
+    ).get()).m;
 
-    const totals = db.prepare(`
+    const totals = await db.prepare(`
       SELECT
         COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) AS spent,
         COALESCE(SUM(CASE WHEN amount > 0 THEN amount       ELSE 0 END), 0) AS income,
-        COUNT(*) AS txCount
+        COUNT(*) AS "txCount"
       FROM transactions
-      WHERE strftime('%Y-%m', date) = ?
+      WHERE left(date, 7) = ?
     `).get(prev);
 
-    const topCat = db.prepare(`
+    const topCat = await db.prepare(`
       SELECT COALESCE(category, 'Uncategorized') AS cat, SUM(ABS(amount)) AS total
       FROM transactions
-      WHERE amount < 0 AND strftime('%Y-%m', date) = ?
+      WHERE amount < 0 AND left(date, 7) = ?
       GROUP BY cat
       ORDER BY total DESC
       LIMIT 1
@@ -249,7 +245,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
 
     const monthLabel = new Date(prev + '-01T00:00:00')
       .toLocaleString('en-US', { month: 'long' });
-    const byPerson = splitByPerson(db, "strftime('%Y-%m', date) = ?", [prev]);
+    const byPerson = await splitByPerson(db, "left(date, 7) = ?", [prev]);
 
     return {
       month: prev,
@@ -275,11 +271,11 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // is otherwise unreachable. The live 404/410 cleanup in sendPushToAll
   // catches outright-dead endpoints; this catches the silent rot.
   async cleanupPushSubscriptions({ staleDays = 30 } = {}) {
-    const before = db.prepare('SELECT COUNT(*) AS cnt FROM push_subscriptions').get().cnt;
-    const result = db.prepare(
-      "DELETE FROM push_subscriptions WHERE last_seen IS NULL OR last_seen < datetime('now', '-' || ? || ' days')"
+    const before = (await db.prepare('SELECT COUNT(*) AS cnt FROM push_subscriptions').get()).cnt;
+    const result = await db.prepare(
+      "DELETE FROM push_subscriptions WHERE last_seen IS NULL OR last_seen < sl_datetime('-' || ? || ' days')"
     ).run(staleDays);
-    const after = db.prepare('SELECT COUNT(*) AS cnt FROM push_subscriptions').get().cnt;
+    const after = (await db.prepare('SELECT COUNT(*) AS cnt FROM push_subscriptions').get()).cnt;
     return { staleDays, before, deleted: result.changes, remaining: after };
   },
 
@@ -362,11 +358,11 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     // whatever is printed on the photo, and these columns are later read by
     // other models (NL-query summary, Foxy) — a receipt must not be able to
     // plant free text, hidden characters, an invented category or a wild total.
-    const knownCategories = db.prepare('SELECT name FROM categories').all().map(r => r.name);
+    const knownCategories = (await db.prepare('SELECT name FROM categories').all()).map(r => r.name);
     const clean = sanitizeReceipt(extracted, { knownCategories, today });
     // Vision output casing is whatever the receipt printed ("WALMART"), so snap
     // it to the spelling this merchant already uses in the ledger.
-    const payee = resolvePayee(db, clean.merchant) || clean.merchant;
+    const payee = await resolvePayee(db, clean.merchant) || clean.merchant;
     const amount = -clean.total;
     const date = clean.date;
 
@@ -376,85 +372,16 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     const notes = ['🧾 Auto-extracted from receipt (needs review)', itemLines]
       .filter(Boolean).join('\n').slice(0, 1000);
 
-    const resolved = applyRules({ payee, amount, notes, category: clean.category });
+    const resolved = await applyRules({ payee, amount, notes, category: clean.category });
     // Whose receipt: a set_person rule, else whoever uploaded it (null = Shared).
     const owner = resolved.person_id !== undefined ? resolved.person_id : (personId ?? null);
 
-    const result = db.prepare(
+    const result = await db.prepare(
       "INSERT INTO transactions (date, payee, category, amount, notes, source, receipt_path, needs_review, person_id) " +
       "VALUES (?, ?, ?, ?, ?, 'receipt-ai', ?, 1, ?)"
     ).run(date, payee, resolved.category, amount, notes, receiptFile, owner);
 
-    return db.prepare('SELECT * FROM transactions WHERE id = ?').get(result.lastInsertRowid);
-  },
-
-  // ── Database backups & integrity ───────────────────────────────────────────
-
-  // Snapshot finance.db using SQLite's online backup API, then verify the
-  // copy by running PRAGMA integrity_check on it. Throws if verification
-  // fails (and deletes the bad backup) so Temporal retries / surfaces the error.
-  async createDatabaseBackup() {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
-    const ts   = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const dest = path.join(BACKUP_DIR, `finance-${ts}.db`);
-
-    // Online backup — safe even while the app keeps reading/writing.
-    await db.backup(dest);
-
-    // Verify by opening the backup read-only and running integrity_check on it.
-    const verify = new Database(dest, { readonly: true, fileMustExist: true });
-    let integrity;
-    try {
-      integrity = verify.prepare('PRAGMA integrity_check').get()?.integrity_check;
-    } finally {
-      verify.close();
-    }
-    if (integrity !== 'ok') {
-      fs.unlinkSync(dest);
-      throw new Error(`Backup verification failed: ${integrity}`);
-    }
-
-    const size = fs.statSync(dest).size;
-    return { path: dest, name: path.basename(dest), size, timestamp: ts };
-  },
-
-  // Keep the most recent N backups, delete the rest.
-  async pruneOldBackups(retain = 14) {
-    if (!fs.existsSync(BACKUP_DIR)) return { kept: 0, deleted: 0 };
-    const files = fs.readdirSync(BACKUP_DIR)
-      .filter(f => /^finance-.*\.db$/.test(f))
-      .map(f => {
-        const fp = path.join(BACKUP_DIR, f);
-        return { name: f, path: fp, mtime: fs.statSync(fp).mtimeMs };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
-    const toKeep   = files.slice(0, retain);
-    const toDelete = files.slice(retain);
-    toDelete.forEach(f => { try { fs.unlinkSync(f.path); } catch (_) {} });
-    return { kept: toKeep.length, deleted: toDelete.length };
-  },
-
-  // Run PRAGMA integrity_check on the live DB. Read-only, safe while the
-  // app is running. Returns { ok: bool, details: string }.
-  async runIntegrityCheck() {
-    const rows = db.prepare('PRAGMA integrity_check').all();
-    const messages = rows.map(r => r.integrity_check);
-    const ok = messages.length === 1 && messages[0] === 'ok';
-    return { ok, details: messages.join(' | ').slice(0, 500) };
-  },
-
-  // List backups newest-first (used by the integrity workflow's alert push
-  // so the admin knows what's available to restore from).
-  async listBackups() {
-    if (!fs.existsSync(BACKUP_DIR)) return [];
-    return fs.readdirSync(BACKUP_DIR)
-      .filter(f => /^finance-.*\.db$/.test(f))
-      .map(f => {
-        const fp = path.join(BACKUP_DIR, f);
-        const s = fs.statSync(fp);
-        return { name: f, size: s.size, mtime: s.mtime.toISOString() };
-      })
-      .sort((a, b) => b.mtime.localeCompare(a.mtime));
+    return await db.prepare('SELECT * FROM transactions WHERE id = ?').get(result.lastInsertRowid);
   },
 
   // ── Trip detection ─────────────────────────────────────────────────────────
@@ -464,15 +391,15 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // geolocation needed — new merchants are a strong proxy for travel.
 
   async findNewPayeeClusters({ windowDays = 7, minNewPayees = 3 } = {}) {
-    const newPayees = db.prepare(`
+    const newPayees = await db.prepare(`
       SELECT lower(payee) as p, MIN(date) as first_seen
       FROM transactions
       WHERE amount < 0
         AND payee IS NOT NULL
-        AND date >= date('now', '-' || ? || ' days')
+        AND date >= sl_date('-' || ? || ' days')
         AND lower(payee) NOT IN (
           SELECT DISTINCT lower(payee) FROM transactions
-          WHERE date < date('now', '-' || ? || ' days') AND payee IS NOT NULL
+          WHERE date < sl_date('-' || ? || ' days') AND payee IS NOT NULL
         )
       GROUP BY lower(payee)
       ORDER BY first_seen ASC
@@ -489,7 +416,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // `withinDays` whose payee was new at trip start. Returns count for
   // logging visibility.
   async hasRecentTripActivity({ tripStartDate, withinDays = 2 }) {
-    const newPayees = db.prepare(`
+    const newPayees = await db.prepare(`
       SELECT DISTINCT lower(payee) as p FROM transactions
       WHERE amount < 0 AND payee IS NOT NULL AND date >= ?
         AND lower(payee) NOT IN (
@@ -501,10 +428,10 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     if (newPayees.length === 0) return { active: false, count: 0 };
 
     const placeholders = newPayees.map(() => '?').join(',');
-    const row = db.prepare(`
+    const row = await db.prepare(`
       SELECT COUNT(*) as cnt FROM transactions
       WHERE amount < 0
-        AND date >= date('now', '-' || ? || ' days')
+        AND date >= sl_date('-' || ? || ' days')
         AND lower(payee) IN (${placeholders})
     `).get(withinDays, ...newPayees.map(p => p.p));
     return { active: row.cnt > 0, count: row.cnt };
@@ -513,7 +440,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // Conclude a trip — totals + top category + date range, based on all
   // expense transactions from tripStartDate with payees new at that time.
   async summarizeTrip({ tripStartDate }) {
-    const newPayees = db.prepare(`
+    const newPayees = await db.prepare(`
       SELECT DISTINCT lower(payee) as p FROM transactions
       WHERE amount < 0 AND payee IS NOT NULL AND date >= ?
         AND lower(payee) NOT IN (
@@ -524,7 +451,7 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
     if (newPayees.length === 0) return { count: 0, total: 0 };
 
     const placeholders = newPayees.map(() => '?').join(',');
-    const txs = db.prepare(`
+    const txs = await db.prepare(`
       SELECT payee, category, ABS(amount) as amt, date
       FROM transactions
       WHERE amount < 0
@@ -556,77 +483,77 @@ module.exports = ({ db, sendPushToAll, sendPushExcept, applyRules, ocrReceiptTex
   // Scheduled on the 1st, so the month's data is final and the email fires
   // exactly once — no "last day of month" cron gymnastics needed.
   async computeMonthlyReport() {
-    const cal = db.prepare(`
-      SELECT strftime('%Y-%m', date('now','start of month','-1 day'))               AS month,
-             date('now')                                                            AS today,
-             CAST(strftime('%d', date('now','start of month','-1 day')) AS INTEGER) AS daysInMonth
+    const cal = await db.prepare(`
+      SELECT left(sl_date('start of month','-1 day'), 7)               AS month,
+             sl_date()                                                            AS today,
+             CAST(substr(sl_date('start of month','-1 day'), 9, 2) AS INTEGER) AS "daysInMonth"
     `).get();
     const month = cal.month;
 
-    const totals = db.prepare(`
+    const totals = await db.prepare(`
       SELECT
         COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) AS spent,
         COALESCE(SUM(CASE WHEN amount > 0 THEN amount       ELSE 0 END), 0) AS income,
-        COUNT(*) AS txCount
-      FROM transactions WHERE strftime('%Y-%m', date) = ?
+        COUNT(*) AS "txCount"
+      FROM transactions WHERE left(date, 7) = ?
     `).get(month);
 
     const spent = totals.spent;
     const income = totals.income;
     const net = income - spent;
 
-    const topCategories = db.prepare(`
+    const topCategories = (await db.prepare(`
       SELECT COALESCE(category, 'Uncategorized') AS cat, SUM(ABS(amount)) AS total
       FROM transactions
-      WHERE amount < 0 AND strftime('%Y-%m', date) = ?
+      WHERE amount < 0 AND left(date, 7) = ?
       GROUP BY cat ORDER BY total DESC LIMIT 6
-    `).all(month).map(c => ({
+    `).all(month)).map(c => ({
       cat: c.cat,
       total: c.total,
       pct: spent > 0 ? (c.total / spent) * 100 : 0
     }));
 
-    const topMerchants = db.prepare(`
-      SELECT payee, COUNT(*) AS cnt, SUM(ABS(amount)) AS total
+    const topMerchants = await db.prepare(`
+      SELECT MIN(payee) AS payee, COUNT(*) AS cnt, SUM(ABS(amount)) AS total
       FROM transactions
-      WHERE amount < 0 AND strftime('%Y-%m', date) = ? AND payee IS NOT NULL AND payee != ''
+      WHERE amount < 0 AND left(date, 7) = ? AND payee IS NOT NULL AND payee != ''
       GROUP BY lower(payee) ORDER BY total DESC LIMIT 5
     `).all(month);
 
-    const biggestExpenses = db.prepare(`
+    const biggestExpenses = await db.prepare(`
       SELECT payee, ABS(amount) AS amount, date, category
       FROM transactions
-      WHERE amount < 0 AND strftime('%Y-%m', date) = ?
+      WHERE amount < 0 AND left(date, 7) = ?
       ORDER BY ABS(amount) DESC LIMIT 5
     `).all(month);
 
-    const prevMonth = db.prepare(
-      "SELECT strftime('%Y-%m', date('now','start of month','-1 day','start of month','-1 day')) AS m"
-    ).get().m;
-    const prevSpent = db.prepare(`
+    const prevMonth = (await db.prepare(
+      "SELECT left(sl_date('start of month','-1 day','start of month','-1 day'), 7) AS m"
+    ).get()).m;
+    const prevSpent = (await db.prepare(`
       SELECT COALESCE(SUM(ABS(amount)), 0) AS total
-      FROM transactions WHERE amount < 0 AND strftime('%Y-%m', date) = ?
-    `).get(prevMonth).total;
+      FROM transactions WHERE amount < 0 AND left(date, 7) = ?
+    `).get(prevMonth)).total;
 
-    const budgets = db.prepare(`
+    const budgets = (await db.prepare(`
       SELECT b.category, b.amount AS budget,
              COALESCE(SUM(ABS(t.amount)), 0) AS spent
       FROM budgets b
       LEFT JOIN transactions t
         ON lower(t.category) = lower(b.category)
-        AND strftime('%Y-%m', t.date) = ?
+        AND left(t.date, 7) = ?
         AND t.amount < 0
       WHERE b.amount > 0
       GROUP BY b.id
       ORDER BY (COALESCE(SUM(ABS(t.amount)), 0) * 1.0 / b.amount) DESC
       LIMIT 8
-    `).all(month)
+    `).all(month))
       .filter(b => b.spent > 0)
       .map(b => ({ category: b.category, budget: b.budget, spent: b.spent, pct: (b.spent / b.budget) * 100 }));
 
     // Who earned and who spent (Shared = household). Only worth showing once
     // there's more than one person in the month.
-    const byPerson = splitByPerson(db, "strftime('%Y-%m', date) = ?", [month]);
+    const byPerson = await splitByPerson(db, "left(date, 7) = ?", [month]);
 
     const monthLabel = new Date(month + '-01T00:00:00')
       .toLocaleString('en-US', { month: 'long', year: 'numeric' });

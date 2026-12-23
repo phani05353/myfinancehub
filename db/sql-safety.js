@@ -15,6 +15,13 @@ const SQL_FORBIDDEN = [
   'savepoint', 'release', 'trigger'
 ];
 
+// Postgres statements a SELECT never needs. Matched outside string literals, so
+// a payee search such as LIKE '%call%' still works.
+const PG_FORBIDDEN = [
+  'copy', 'call', 'lock', 'listen', 'notify', 'execute', 'prepare',
+  'deallocate', 'discard', 'set', 'reset'
+];
+
 // The ONLY tables an NL query may read. The read-only DB handle can physically
 // see the whole finance.db file — which also holds `app_settings` (session_secret,
 // vapid_private), the `sessions` store, `users` (oidc_sub/email) and
@@ -35,7 +42,20 @@ const ALLOWED_TABLES = new Set([
 // pragma_database_list…): "pragma_" has no word boundary, so the PRAGMA keyword
 // ban misses them, and a comma join (FROM transactions, pragma_database_list)
 // slips past the FROM/JOIN scan.
-const SQL_DENY_IDENTIFIERS = /\b(?:app_settings|sessions|users|push_subscriptions|sqlite_[a-z_]*|pragma_[a-z_]*)\b/i;
+//
+// Postgres: `session` is connect-pg-simple's store; pg_* covers the system
+// catalog and admin functions (pg_sleep, pg_read_file, pg_terminate_backend…);
+// information_schema lists every table; set_config/current_setting would change
+// or read the connection's settings (e.g. lift the statement timeout); the
+// *_to_xml family and dblink run a query given as a STRING, which this text scan
+// cannot see into; lo_* reads large objects. The finance_ro role's per-table
+// grants (db/schema.pg.sql) are the database-side copy of this allow-list.
+const SQL_DENY_IDENTIFIERS = new RegExp('\\b(?:' + [
+  'app_settings', 'sessions?', 'users', 'push_subscriptions',
+  'sqlite_[a-z_]*', 'pragma_[a-z_]*',
+  'pg_[a-z_0-9]*', 'information_schema', 'set_config', 'current_setting',
+  '[a-z_]*_to_xml[a-z_]*', 'xpath[a-z_]*', 'dblink[a-z_]*', 'lo_[a-z_]*'
+].join('|') + ')\\b', 'i');
 
 // Validate that a string is a SINGLE read-only SELECT statement. Returns the
 // cleaned SQL (with a LIMIT enforced) or throws with a clear reason.
@@ -88,7 +108,23 @@ function validateReadonlySql(rawSql, { rowCap = NLQUERY_ROW_CAP } = {}) {
   // payee = 'session users' can't trip the table checks below. (In SQLite single
   // quotes are strings; double quotes are identifiers — so real table refs, quoted
   // or not, are still seen.)
-  const analyzable = sql.replace(/'(?:[^']|'')*'/g, "''");
+  let analyzable = sql.replace(/'(?:[^']|'')*'/g, "''");
+
+  // Postgres has other ways to write strings and names that this scan would
+  // misread: $$dollar quotes$$, E'backslash \\' escapes' and U&"\\0061" names can
+  // each hide a forbidden word or a quote. No generated query needs them.
+  if (analyzable.includes('$') || /(?:^|\W)(?:e|u&)'/i.test(analyzable) || /u&\s*"/i.test(analyzable)) {
+    throw new Error('Unsupported quoting in query');
+  }
+
+  for (const kw of PG_FORBIDDEN) {
+    if (new RegExp(`\\b${kw}\\b`, 'i').test(analyzable)) {
+      throw new Error(`Disallowed keyword in query: ${kw.toUpperCase()}`);
+    }
+  }
+
+  // EXTRACT(YEAR FROM date::date) is not reading a table called "date".
+  analyzable = analyzable.replace(/\bextract\s*\(\s*[a-z_]+\s+from\b/gi, 'extract(');
 
   // Backstop: hard-reject any reference to a secret/PII/internal identifier,
   // matched anywhere. Catches constructs the FROM/JOIN scan below might miss

@@ -1,33 +1,23 @@
 // Unit tests for payee canonicalization — the rules that decide when two
 // payees are "the same merchant" and which spelling survives. Run with:
 //   node --test
-// Uses an in-memory SQLite DB for the DB-backed helpers; no server boot.
+// Uses in-process Postgres (PGlite, test/pg-helper.js) for the DB-backed helpers; no server boot.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const Database = require('better-sqlite3');
+const { freshDb } = require('./pg-helper');
 const {
   normalizePayee, payeeKey, pickCanonicalPayee, resolvePayee, mergeLikePayees
 } = require('../lib/payee');
 
-function freshDb() {
-  const db = new Database(':memory:');
-  db.exec(`
-    CREATE TABLE transactions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL, payee TEXT NOT NULL, category TEXT, amount REAL NOT NULL
-    );
-    CREATE TABLE subscriptions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, payee TEXT
-    );
-  `);
-  return db;
+// Real Postgres (PGlite) with the app's schema, through the production adapter.
+async function addTx(db, payee, n = 1) {
+  const stmt = db.prepare("INSERT INTO transactions (date, payee, amount) VALUES ('2026-07-01', ?, -10)");
+  for (let i = 0; i < n; i++) await stmt.run(payee);
 }
 
-function addTx(db, payee, n = 1) {
-  const stmt = db.prepare("INSERT INTO transactions (date, payee, amount) VALUES ('2026-07-01', ?, -10)");
-  for (let i = 0; i < n; i++) stmt.run(payee);
-}
+const spellingsOf = async (db) =>
+  (await db.prepare('SELECT DISTINCT payee FROM transactions').all()).map(r => r.payee);
 
 // ── normalizePayee ────────────────────────────────────────────────────────────
 
@@ -77,80 +67,80 @@ test('a single Title Case sighting still beats a common shouty spelling', () => 
 
 // ── resolvePayee ──────────────────────────────────────────────────────────────
 
-test('snaps a new spelling onto the one already stored', () => {
-  const db = freshDb();
-  addTx(db, 'Amazon', 3);
-  assert.equal(resolvePayee(db, 'AMAZON'), 'Amazon');
-  assert.equal(resolvePayee(db, '  amazon  '), 'Amazon');
+test('snaps a new spelling onto the one already stored', async () => {
+  const db = await freshDb();
+  await addTx(db, 'Amazon', 3);
+  assert.equal(await resolvePayee(db, 'AMAZON'), 'Amazon');
+  assert.equal(await resolvePayee(db, '  amazon  '), 'Amazon');
 });
 
-test('leaves a genuinely new merchant alone (just cleaned up)', () => {
-  const db = freshDb();
-  addTx(db, 'Amazon', 3);
-  assert.equal(resolvePayee(db, '  Trader   Joes '), 'Trader Joes');
+test('leaves a genuinely new merchant alone (just cleaned up)', async () => {
+  const db = await freshDb();
+  await addTx(db, 'Amazon', 3);
+  assert.equal(await resolvePayee(db, '  Trader   Joes '), 'Trader Joes');
 });
 
-test('a better-spelled newcomer wins and pulls the stored rows with it', () => {
-  const db = freshDb();
-  addTx(db, 'COSTCO WHOLESALE', 4);
+test('a better-spelled newcomer wins and pulls the stored rows with it', async () => {
+  const db = await freshDb();
+  await addTx(db, 'COSTCO WHOLESALE', 4);
 
-  assert.equal(resolvePayee(db, 'Costco Wholesale'), 'Costco Wholesale');
-  const spellings = db.prepare('SELECT DISTINCT payee FROM transactions').all().map(r => r.payee);
+  assert.equal(await resolvePayee(db, 'Costco Wholesale'), 'Costco Wholesale');
+  const spellings = await spellingsOf(db);
   assert.deepEqual(spellings, ['Costco Wholesale']);
 });
 
-test('a worse-spelled newcomer loses and leaves stored rows untouched', () => {
-  const db = freshDb();
-  addTx(db, 'Costco Wholesale', 1);
+test('a worse-spelled newcomer loses and leaves stored rows untouched', async () => {
+  const db = await freshDb();
+  await addTx(db, 'Costco Wholesale', 1);
 
-  assert.equal(resolvePayee(db, 'COSTCO WHOLESALE'), 'Costco Wholesale');
-  const spellings = db.prepare('SELECT DISTINCT payee FROM transactions').all().map(r => r.payee);
+  assert.equal(await resolvePayee(db, 'COSTCO WHOLESALE'), 'Costco Wholesale');
+  const spellings = await spellingsOf(db);
   assert.deepEqual(spellings, ['Costco Wholesale']);
 });
 
 // ── mergeLikePayees ───────────────────────────────────────────────────────────
 
-test('collapses case and whitespace variants onto one spelling', () => {
-  const db = freshDb();
-  addTx(db, 'AMAZON', 5);
-  addTx(db, 'Amazon', 2);
-  addTx(db, 'amazon ', 1);
+test('collapses case and whitespace variants onto one spelling', async () => {
+  const db = await freshDb();
+  await addTx(db, 'AMAZON', 5);
+  await addTx(db, 'Amazon', 2);
+  await addTx(db, 'amazon ', 1);
 
-  const out = mergeLikePayees(db);
+  const out = await mergeLikePayees(db);
   assert.equal(out.groups, 1);
   assert.equal(out.rows, 6);
 
-  const spellings = db.prepare('SELECT DISTINCT payee FROM transactions').all().map(r => r.payee);
+  const spellings = await spellingsOf(db);
   assert.deepEqual(spellings, ['Amazon']);
 });
 
-test('does not merge merchants that differ by more than case', () => {
-  const db = freshDb();
-  addTx(db, 'Amazon');
-  addTx(db, 'AMZN Mktp US*2X');
+test('does not merge merchants that differ by more than case', async () => {
+  const db = await freshDb();
+  await addTx(db, 'Amazon');
+  await addTx(db, 'AMZN Mktp US*2X');
 
-  mergeLikePayees(db);
-  const count = db.prepare('SELECT COUNT(DISTINCT payee) AS c FROM transactions').get().c;
+  await mergeLikePayees(db);
+  const count = (await db.prepare('SELECT COUNT(DISTINCT payee) AS c FROM transactions').get()).c;
   assert.equal(count, 2);
 });
 
-test('is idempotent — a second pass changes nothing', () => {
-  const db = freshDb();
-  addTx(db, 'KROGER', 4);
-  addTx(db, 'Kroger', 1);
+test('is idempotent — a second pass changes nothing', async () => {
+  const db = await freshDb();
+  await addTx(db, 'KROGER', 4);
+  await addTx(db, 'Kroger', 1);
 
-  mergeLikePayees(db);
-  const second = mergeLikePayees(db);
+  await mergeLikePayees(db);
+  const second = await mergeLikePayees(db);
   assert.equal(second.groups, 0);
   assert.equal(second.rows, 0);
 });
 
-test('drags linked subscriptions onto the same spelling', () => {
-  const db = freshDb();
-  addTx(db, 'NETFLIX', 4);
-  addTx(db, 'Netflix', 1);
-  db.prepare("INSERT INTO subscriptions (name, payee) VALUES ('Netflix', 'NETFLIX')").run();
+test('drags linked subscriptions onto the same spelling', async () => {
+  const db = await freshDb();
+  await addTx(db, 'NETFLIX', 4);
+  await addTx(db, 'Netflix', 1);
+  await db.prepare("INSERT INTO subscriptions (name, amount, billing_cycle, next_due_date, payee) VALUES ('Netflix', 15, 'monthly', '2026-08-01', 'NETFLIX')").run();
 
-  mergeLikePayees(db);
-  assert.equal(db.prepare('SELECT payee FROM subscriptions').get().payee, 'Netflix');
+  await mergeLikePayees(db);
+  assert.equal((await db.prepare('SELECT payee FROM subscriptions').get()).payee, 'Netflix');
 });

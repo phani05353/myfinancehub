@@ -7,7 +7,7 @@
 #   finance-hub/
 #   ├── deploy.sh             ← this script
 #   ├── myfinancehub/         ← git repo (auto-cloned if missing)
-#   ├── container-data/       ← finance SQLite DB     (preserved across deploys)
+#   ├── container-data/       ← pre-Postgres SQLite file (imported once, kept for rollback)
 #   └── container-receipts/   ← receipt images / PDFs (preserved across deploys)
 #
 # Temporal is now SHARED: a single server owned by the home-lab-utils stack

@@ -18,11 +18,25 @@ const SCHEDULES = [
   { id: 'weekly-insights',       workflow: 'weeklyInsightsWorkflow',       cron: '0 18 * * 0',  note: 'Sun 18:00' },
   { id: 'month-end-close',       workflow: 'monthEndCloseWorkflow',        cron: '0 8 1 * *',   note: '1st of month 08:00' },
   { id: 'monthly-report-email',  workflow: 'monthlyReportEmailWorkflow',   cron: '0 21 1 * *',  note: '1st of month 21:00 (prev month report)' },
-  { id: 'daily-backup',          workflow: 'dailyBackupWorkflow',          cron: '0 3 * * *',   note: '03:00 daily' },
-  { id: 'weekly-integrity-check',workflow: 'weeklyIntegrityCheckWorkflow', cron: '0 4 * * 0',   note: 'Sun 04:00' },
   { id: 'trip-detection',        workflow: 'detectTripsWorkflow',          cron: '0 6 * * *',   note: '06:00 daily' },
   { id: 'push-cleanup',          workflow: 'cleanupPushSubscriptionsWorkflow', cron: '0 4 */3 * *', note: 'every 3 days 04:00' }
 ];
+
+// Schedules this worker used to own. Deleted on start so they stop firing a
+// workflow that no longer exists. daily-backup / weekly-integrity-check backed
+// up and checked the SQLite file; Postgres backups and health checks now run in
+// the homelab ts-worker (postgres-backup / postgres-health).
+const RETIRED_SCHEDULES = ['daily-backup', 'weekly-integrity-check'];
+
+async function retireSchedule(client, id) {
+  try {
+    await client.schedule.getHandle(id).delete();
+    return 'deleted';
+  } catch (e) {
+    if (e?.name === 'ScheduleNotFoundError' || /not found/i.test(e?.message || '')) return 'already gone';
+    throw e;
+  }
+}
 
 async function ensureSchedule(client, def) {
   const handle = client.schedule.getHandle(def.id);
@@ -114,6 +128,10 @@ async function startWorker({ db, sendPushToAll, sendPushExcept, applyRules, ocrR
   for (const def of SCHEDULES) {
     const status = await ensureSchedule(__client, def).catch(e => `error: ${e.message}`);
     console.log(`  schedule ${def.id} (${def.note}) → ${status}`);
+  }
+  for (const id of RETIRED_SCHEDULES) {
+    const status = await retireSchedule(__client, id).catch(e => `error: ${e.message}`);
+    console.log(`  retired schedule ${id} → ${status}`);
   }
 }
 
