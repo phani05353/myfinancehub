@@ -1,16 +1,10 @@
-// The Postgres adapter (db/pg.js) and the one-time SQLite import
-// (db/import-sqlite.js), against in-process Postgres (PGlite). Run with: node --test
+// The Postgres adapter (db/pg.js), against in-process Postgres (PGlite).
+// Run with: node --test
 // Amounts are made up: this repo is public.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const Database = require('better-sqlite3');
 const { toPgParams } = require('../db/pg');
-const { importFromSqlite } = require('../db/import-sqlite');
-const { NUMBER_COLUMNS, cleanRow } = require('../db/check-sqlite');
 const { personFilter } = require('../lib/people');
 const { freshDb } = require('./pg-helper');
 
@@ -111,101 +105,4 @@ test('a receipt keeps the category and person its rules assign (async applyRules
   assert.equal(row.category, 'Coffee');
   assert.equal(row.person_id, 1);
   assert.equal(row.needs_review, 1);
-});
-
-// ── SQLite import ─────────────────────────────────────────────────────────────
-
-function oldSqlite() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mfh-import-'));
-  const file = path.join(dir, 'finance.db');
-  const s = new Database(file);
-  s.exec(fs.readFileSync(path.join(__dirname, '..', 'db', 'schema.sql'), 'utf8'));
-  // The columns the old server added at boot, on top of schema.sql.
-  for (const sql of [
-    "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'",
-    'ALTER TABLE users ADD COLUMN display_name TEXT',
-    'ALTER TABLE transactions ADD COLUMN receipt_path TEXT',
-    'ALTER TABLE transactions ADD COLUMN needs_review INTEGER DEFAULT 0',
-    'ALTER TABLE transactions ADD COLUMN person_id INTEGER',
-    'ALTER TABLE subscriptions ADD COLUMN person_id INTEGER REFERENCES people(id)',
-    'ALTER TABLE reminders ADD COLUMN person_id INTEGER REFERENCES people(id)',
-  ]) { try { s.exec(sql); } catch (_) { /* already in schema.sql */ } }
-  s.exec(`
-    INSERT INTO users (id, username, role) VALUES (3, 'owner', 'admin');
-    INSERT INTO people (id, name, color, user_id) VALUES (5, 'Owner', '#123456', 3);
-    INSERT INTO transactions (id, date, payee, amount, person_id) VALUES
-      (10, '2026-01-02', 'Cafe', -4.25, 5),
-      (11, '2026-01-03', 'Pay', 100.10, 77);
-    INSERT INTO app_settings (key, value) VALUES ('session_secret', 'abc');
-    INSERT INTO savings_goals (id, name, target_amount, saved_amount) VALUES (2, 'Trip', 500, 20);
-    INSERT INTO savings_contributions (goal_id, person_id, amount, date) VALUES (2, 5, 20, '2026-01-04');
-  `);
-  s.close();
-  return file;
-}
-
-test('imports every row once, keeps ids, repairs dangling references', async () => {
-  const db = await freshDb();
-  const file = oldSqlite();
-
-  const out = await importFromSqlite(db, file, { log: () => {} });
-  assert.equal(out.counts.transactions, 2);
-  assert.equal(out.counts.people, 1);
-  assert.equal(out.fixed['transactions.person_id'], 1); // person 77 never existed
-
-  const tx = await db.prepare('SELECT id, amount, person_id FROM transactions ORDER BY id').all();
-  assert.deepEqual(tx, [{ id: 10, amount: -4.25, person_id: 5 }, { id: 11, amount: 100.1, person_id: null }]);
-
-  // New rows continue after the copied ids.
-  const next = await db.prepare("INSERT INTO transactions (date, payee, amount) VALUES ('2026-02-01', 'X', -1)").run();
-  assert.equal(next.lastInsertRowid, 12);
-
-  // Marker set: a second boot does nothing.
-  assert.equal(await importFromSqlite(db, file, { log: () => {} }), null);
-});
-
-test('odd values: blanks and NULs are cleaned, anything else stops the import naming the row', async () => {
-  const file = oldSqlite();
-  const s = new Database(file);
-  s.exec("INSERT INTO reminders (id, title, due_date, amount, recur_days) VALUES (4, 'Bill', '2026-01-09', '', '')");
-  s.prepare('UPDATE transactions SET notes = ? WHERE id = 10').run('a\0b');
-  s.close();
-  const db = await freshDb();
-  const out = await importFromSqlite(db, file, { log: () => {} });
-  assert.equal(out.fixed['reminders.amount blank to NULL'], 1);
-  assert.deepEqual(await db.prepare('SELECT amount, recur_days FROM reminders').get(), { amount: null, recur_days: null });
-  assert.equal((await db.prepare('SELECT notes FROM transactions WHERE id = 10').get()).notes, 'ab');
-
-  const file2 = oldSqlite();
-  const s2 = new Database(file2);
-  s2.exec("UPDATE transactions SET amount = '1,200.00' WHERE id = 11");
-  s2.close();
-  const db2 = await freshDb();
-  await assert.rejects(importFromSqlite(db2, file2, { log: () => {} }), (e) => /transactions\.amount, row id 11/.test(e.message) && !e.message.includes('1,200'));
-  assert.equal((await db2.prepare('SELECT COUNT(*) AS n FROM users').get()).n, 0); // all or nothing
-});
-
-test('the SQLite check knows every number column of the schema', async () => {
-  const db = await freshDb();
-  const rows = await db.prepare(`SELECT table_name AS t, column_name AS c, data_type AS d, is_nullable AS n
-    FROM information_schema.columns WHERE table_schema = 'public' AND data_type IN ('integer', 'numeric')`).all();
-  const actual = {};
-  for (const r of rows) (actual[r.t] ||= {})[r.c] = [r.d, r.n === 'YES'];
-  assert.deepEqual(NUMBER_COLUMNS, actual);
-  const problems = [];
-  cleanRow('reminders', { id: 1, recur_days: 7.5 }, {}, problems);
-  assert.equal(problems.length, 1);
-});
-
-test('never imports into a database that already has data', async () => {
-  const db = await freshDb();
-  await db.prepare("INSERT INTO categories (name) VALUES ('Food')").run();
-  const logs = [];
-  assert.equal(await importFromSqlite(db, oldSqlite(), { log: (m) => logs.push(m) }), null);
-  assert.match(logs.join('\n'), /already has rows/);
-});
-
-test('no SQLite file: nothing to do', async () => {
-  const db = await freshDb();
-  assert.equal(await importFromSqlite(db, path.join(os.tmpdir(), 'nope-does-not-exist.db')), null);
 });

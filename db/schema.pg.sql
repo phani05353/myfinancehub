@@ -1,9 +1,8 @@
 -- MyFinanceHub schema on Postgres (database `finance` on homelab-shared-db).
--- Idempotent: run on every boot. Mirrors db/schema.sql (the SQLite schema it
--- replaced) INCLUDING the columns the old ALTER-based migrations added, so a
--- SQLite → Postgres import is column-for-column.
+-- Idempotent: run on every boot. The data came from SQLite (moved 2026-12-22),
+-- which explains some of the types.
 --
--- Deliberate choices (keep behaviour identical to the SQLite app):
+-- Deliberate choices (they keep the behaviour of the SQLite version):
 --   * Dates stay TEXT 'YYYY-MM-DD' and timestamps TEXT 'YYYY-MM-DD HH:MM:SS'
 --     (UTC), exactly as stored before — string comparison/sorting keeps working
 --     and the front end sees the same values.

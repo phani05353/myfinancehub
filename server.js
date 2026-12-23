@@ -3,7 +3,6 @@ const express = require('express');
 const session = require('express-session');
 const { Issuer, generators } = require('openid-client');
 const { poolDb, financeUrl } = require('./db/pg');
-const { importFromSqlite } = require('./db/import-sqlite');
 const multer = require('multer');
 const { parse } = require('csv-parse/sync');
 const path = require('path');
@@ -42,7 +41,6 @@ for (const method of ['get', 'post', 'put', 'patch', 'delete', 'all', 'use']) {
     (method === 'get' && args.length === 1) ? register(...args) : register(...args.map(catchAsync));
 }
 const PORT = process.env.PORT || 3000;
-const SQLITE_PATH = path.join(__dirname, 'data', 'finance.db');   // pre-Postgres DB, imported once
 const SCHEMA_PATH = path.join(__dirname, 'db', 'schema.pg.sql');
 
 const crypto = require('crypto');
@@ -83,17 +81,13 @@ async function initDb() {
   // Idempotent: every statement is IF NOT EXISTS / CREATE OR REPLACE.
   await db.exec(fs.readFileSync(SCHEMA_PATH, 'utf8'));
 
-  // First boot on Postgres: copy everything over from the old SQLite file.
-  const imported = await importFromSqlite(db, SQLITE_PATH);
-  if (imported) {
-    console.log(`[db] imported SQLite data: ${JSON.stringify(imported.counts)}`);
-  } else if (!fs.existsSync(SQLITE_PATH) && process.env.ALLOW_EMPTY_DB !== '1' &&
-             !await db.prepare('SELECT 1 FROM app_settings LIMIT 1').get()) {
-    // Never started before AND no old database to bring over: a brand-new
-    // install, or the data folder is not mounted. Starting anyway would show an
-    // empty ledger and, from then on, skip the import for good.
-    throw new Error(`the database is empty and there is no ${SQLITE_PATH} to import. ` +
-      'If this is a new install set ALLOW_EMPTY_DB=1 for the first start; otherwise check the data mount.');
+  // Every database this app has started on has settings. None means a brand-new
+  // install, or that the real database is gone: starting anyway would show an
+  // empty ledger and hide the loss.
+  if (process.env.ALLOW_EMPTY_DB !== '1' &&
+      !await db.prepare('SELECT 1 FROM app_settings LIMIT 1').get()) {
+    throw new Error('the database is empty. For a new install set ALLOW_EMPTY_DB=1 for the first ' +
+      'start; otherwise restore the finance database from a backup.');
   }
 
   // Persist session secret in DB so it survives container restarts
@@ -2642,7 +2636,7 @@ const NLQUERY_ENABLED  = !['0', 'false', 'no', 'off'].includes(
 // be unit-tested in isolation (see db/sql-safety.js, test/sql-safety.test.js).
 const { validateReadonlySql, NLQUERY_ROW_CAP } = require('./db/sql-safety');
 
-// Schema description handed to the model. Kept curated (not the raw schema.sql) so
+// Schema description handed to the model. Kept curated (not the raw schema.pg.sql) so
 // the model only ever sees the user-data tables — never users/sessions/secrets.
 const NLQUERY_SCHEMA_DOC = `
 You are a PostgreSQL expert for a personal finance app. Tables (only these — never reference any others):
@@ -3026,7 +3020,7 @@ app.use((err, req, res, next) => {
 
 // ─── STARTUP ──────────────────────────────────────────────────────────────────
 // Everything that needs the database runs here, in order, before the server
-// starts listening: schema, one-time SQLite import, settings, data fix-ups,
+// starts listening: schema, settings, data fix-ups,
 // people migrations. Any failure exits so Docker restarts us rather than
 // serving requests against a half-initialised database.
 

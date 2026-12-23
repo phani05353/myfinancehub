@@ -14,7 +14,6 @@
 #
 # Then open http://your-homelab-ip:3000
 # All data lives in that Postgres database (db/schema.pg.sql is applied on start).
-# /app/data only holds the pre-Postgres SQLite file, imported once if present.
 #
 # Base image is Debian slim (not Alpine) because @temporalio/worker ships
 # prebuilt binaries for glibc only.
@@ -22,9 +21,9 @@
 
 FROM node:22-slim
 
-# Build deps for better-sqlite3 native bindings + ca-certs for outbound HTTPS
+# ca-certs for outbound HTTPS, wget for the health check
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 make g++ ca-certificates wget \
+ && apt-get install -y --no-install-recommends ca-certificates wget \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -34,22 +33,13 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 
 # Install dependencies first (layer cached unless the manifest/lockfile change).
-# pnpm-workspace.yaml carries onlyBuiltDependencies so the native deps
-# (better-sqlite3, @swc/core) are actually compiled rather than skipped.
+# pnpm-workspace.yaml lists the dependencies allowed to run build scripts.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --prod --frozen-lockfile
 
-# Drop the build toolchain to keep the runtime image leaner
-RUN apt-get purge -y python3 make g++ \
- && apt-get autoremove -y \
- && rm -rf /var/lib/apt/lists/*
-
 COPY . .
 
-# Data dir is the only thing that needs to persist between container restarts
-RUN mkdir -p data uploads
-
-VOLUME ["/app/data"]
+RUN mkdir -p uploads
 
 EXPOSE 3000
 

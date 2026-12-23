@@ -7,7 +7,6 @@
 #   finance-hub/
 #   ├── deploy.sh             ← this script
 #   ├── myfinancehub/         ← git repo (auto-cloned if missing)
-#   ├── container-data/       ← pre-Postgres SQLite file (imported once, kept for rollback)
 #   └── container-receipts/   ← receipt images / PDFs (preserved across deploys)
 #
 # Temporal is now SHARED: a single server owned by the home-lab-utils stack
@@ -151,7 +150,6 @@ docker run -d \
   --network "$NETWORK_NAME" \
   --restart unless-stopped \
   $PUBLISH \
-  -v "$BASE_DIR/container-data:/app/data" \
   -v "$BASE_DIR/container-receipts:/app/uploads/receipts" \
   $ENV_FILE_ARG \
   -e TEMPORAL_ADDRESS="${TEMPORAL_CONTAINER}:7233" \

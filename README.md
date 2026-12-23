@@ -1,6 +1,6 @@
 # MyFinanceHub
 
-A self-hosted personal finance tracker for households. Import transactions via CSV, log income and expenses, track subscriptions, set bill reminders, attach receipts, auto-categorize with a rules engine, and explore spending through a rich analytics dashboard. Now with **real-time Web Push notifications** orchestrated by **Temporal** workflows — bill reminders, budget alerts, price-hike detection, daily recap, a weekly digest, monthly close summaries, and auto-detected **trip tracking** all land on your phone's lock screen exactly when they should. Reliability is baked in via **nightly verified SQLite backups** and a **weekly integrity check** that pages you on corruption. All runs locally, no cloud dependency. Installable as a PWA on mobile and desktop.
+A self-hosted personal finance tracker for households. Import transactions via CSV, log income and expenses, track subscriptions, set bill reminders, attach receipts, auto-categorize with a rules engine, and explore spending through a rich analytics dashboard. Now with **real-time Web Push notifications** orchestrated by **Temporal** workflows — bill reminders, budget alerts, price-hike detection, daily recap, a weekly digest, monthly close summaries, and auto-detected **trip tracking** all land on your phone's lock screen exactly when they should. Reliability is baked in via **nightly verified Postgres backups** and a **weekly database health check** (both run by home-lab-utils). All runs locally, no cloud dependency. Installable as a PWA on mobile and desktop.
 
 ## Features
 
@@ -206,7 +206,6 @@ The `deploy.sh` script brings up **two containers** on a private docker network 
 finance-hub/
 ├── deploy.sh             ← this script
 ├── myfinancehub/         ← git repo (auto-cloned on first run)
-├── container-data/       ← pre-Postgres SQLite file (imported once, kept as a rollback copy)
 └── container-receipts/   ← receipt files    (preserved across deploys)
 ```
 
@@ -239,10 +238,9 @@ VAPID keys are generated and persisted in the database on first boot — no manu
 
 The data lives in the `finance` database on the homelab's shared Postgres (`homelab-shared-db`). home-lab-utils creates the database and two roles from the `FINANCE_PG_PASSWORD` and `FINANCE_RO_PG_PASSWORD` secrets; set the **same** values here. `finance` owns the tables; `finance_ro` can only read the tables the Ask feature may see.
 
-- Before the deploy touches the running app it checks both logins, and that every value in the SQLite file fits Postgres ([db/check-sqlite.js](db/check-sqlite.js)). If not, it stops and the old app keeps running. Afterwards it waits for `/health` and fails if the new app never answers. Deploy home-lab-utils first: it creates the database.
-- **Moving from SQLite is automatic.** The first start on an empty database copies `container-data/finance.db` in one transaction, checks the row counts and the total of all amounts, and refuses to start if they differ. It also refuses an empty database with no SQLite file, which usually means the data folder is not mounted (`ALLOW_EMPTY_DB=1` for a new install). The SQLite file is only read. Everyone signs in once more.
-- **Going back:** deploy the last commit before the move. It uses the untouched SQLite file, so anything entered since the move is missing there. The reverse also holds: what you enter in SQLite after going back is **not** picked up when you move to Postgres again, unless you import again as below.
-- **Importing again** (only if nothing worth keeping was entered since): stop the app, drop and recreate the `finance` database, start the app.
+- Before the deploy touches the running app it checks both logins. If one fails, it stops and the old app keeps running. Afterwards it waits for `/health` and fails if the new app never answers. Deploy home-lab-utils first: it creates the database.
+- The app refuses to start on an empty database, so a lost one is never mistaken for an empty ledger. Set `ALLOW_EMPTY_DB=1` for the first start of a new install; otherwise restore a backup.
+- Backups and restore steps: `docs/postgres-maintenance.md` in home-lab-utils.
 
 ---
 
@@ -351,9 +349,7 @@ myfinancehub/
 ├── db/
 │   ├── schema.pg.sql         # Database schema (auto-applied on startup)
 │   ├── pg.js                 # Async Postgres access (prepare/get/all/run, transactions)
-│   ├── import-sqlite.js      # One-time copy of the old SQLite data
-│   ├── check-sqlite.js       # Finds values in it that Postgres cannot take
-│   └── schema.sql            # The old SQLite schema (only used to test the import)
+│   └── sql-safety.js         # Read-only SQL guard for Ask
 ├── public/
 │   ├── index.html            # SPA shell
 │   ├── manifest.json         # PWA manifest
@@ -371,7 +367,6 @@ myfinancehub/
 │       └── import.js
 ├── scripts/
 │   └── generate-icons.py     # Regenerates PWA icons from the homepage logo design
-├── data/                     # Pre-Postgres SQLite file, if any (gitignored)
 ├── uploads/receipts/         # Receipt files (gitignored)
 ├── deploy.sh                 # Two-container homelab deploy
 ├── Dockerfile                # Debian slim for Temporal SDK compatibility
@@ -537,7 +532,7 @@ Every chart and report above (and `/api/transactions`, `/api/transactions/summar
 | `FINANCE_PG_PASSWORD` | — | Password of the `finance` role on `homelab-shared-db`. Required unless `FINANCE_DATABASE_URL` is set. |
 | `FINANCE_RO_PG_PASSWORD` | — | Password of the read-only `finance_ro` role. Ask, the weekly digest and the agent summary need it. |
 | `FINANCE_PG_HOST` | `homelab-shared-db` | Postgres host for the two passwords above |
-| `ALLOW_EMPTY_DB` | — | Set to `1` for the first start of a new install (empty database, no SQLite file to import) |
+| `ALLOW_EMPTY_DB` | — | Set to `1` for the first start of a new install (empty database). Without it the app refuses to start on an empty database |
 | `FINANCE_DATABASE_URL`, `FINANCE_RO_DATABASE_URL` | — | Full connection URLs, instead of the passwords (local development) |
 | `TEMPORAL_ADDRESS` | `localhost:7233` | gRPC address of the Temporal server |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace |

@@ -15,7 +15,7 @@ const acorn = require('acorn');
 const { freshDb } = require('./pg-helper');
 const { toPgParams } = require('../db/pg');
 
-const FILES = ['server.js', 'temporal/activities.js', 'lib/payee.js', 'lib/people.js', 'db/import-sqlite.js'];
+const FILES = ['server.js', 'temporal/activities.js', 'lib/payee.js', 'lib/people.js'];
 
 // What a ${…} hole stands for, by its source text and the SQL just before it.
 // A hole is a WHERE fragment, an `AND …` clause, a SET list, a table name or a
@@ -38,8 +38,6 @@ function fillHole(expr, before) {
   if (/^(days|months|2 \* days|months - 1|keep)$/.test(e)) return '30';
   if (/^boundary$/.test(e)) return "sl_date('start of year')";
   if (/^setClauses$/.test(e) || /^cols\.map\(c => `\$\{c\} = \?`\)/.test(e)) return 'id = ?';
-  if (/^cols\.map\(\(c\) => `"\$\{c\}"`\)/.test(e)) return '"id"';
-  if (/^tuples/.test(e)) return '(?)';
   if (/^conditions$|conds|whereClause|^w$/.test(e)) return '';
   if (/pf\b|personWhere|\bmonth\b/.test(e)) return '';
   if (/placeholders|\.map\(\(\) => '\?'\)/.test(e)) return '?';
@@ -93,10 +91,7 @@ function collect() {
           n.callee.property.name === 'prepare' && n.arguments.length) {
         const a = n.arguments[0];
         const where = `${rel}:${n.loc.start.line}`;
-        const obj = n.callee.object;
-        // db/import-sqlite.js reads the OLD SQLite file through `src`: not Postgres.
-        if (obj.type === 'Identifier' && obj.name === 'src') { /* skip */ }
-        else if (literalConcat(a) !== null) out.push({ where, sql: literalConcat(a) });
+        if (literalConcat(a) !== null) out.push({ where, sql: literalConcat(a) });
         else if (a.type === 'Identifier' && consts[a.name] !== undefined) out.push({ where, sql: consts[a.name] });
         else if (a.type === 'Identifier' && a.name === 'sql') { /* built in a variable: see DYNAMIC */ }
         else if (a.type === 'TemplateLiteral') {

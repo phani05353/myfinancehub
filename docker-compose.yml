@@ -7,14 +7,14 @@ services:
     ports:
       - "3000:3000"
     volumes:
-      - ./data:/app/data        # pre-Postgres SQLite file, imported once if present
       - ./uploads:/app/uploads  # Temp upload staging
     environment:
       - NODE_ENV=production
       - PORT=3000
       # "Ask" also needs a read-only finance_ro role and FINANCE_RO_DATABASE_URL.
       - FINANCE_DATABASE_URL=postgres://finance:${FINANCE_PG_PASSWORD:?set FINANCE_PG_PASSWORD in .env}@db:5432/finance
-      # A new install starts empty; remove once ./data/finance.db is to be imported
+      # A new install starts empty. Remove after the first start, so a lost
+      # database is refused instead of showing an empty ledger.
       - ALLOW_EMPTY_DB=1
       # Optional — auto-generated and persisted in the DB if not set
       - SESSION_SECRET=${SESSION_SECRET:-}
