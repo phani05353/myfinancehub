@@ -1,10 +1,8 @@
 # pnpm settings. pnpm 11 gates dependency build scripts: it errors
 # (ERR_PNPM_IGNORED_BUILDS) unless every dep with a build script is explicitly
 # approved here via `allowBuilds` (the `onlyBuiltDependencies` list is not
-# honored by pnpm 11). better-sqlite3 in particular must build, or it ships
-# without its compiled binding.
+# honored by pnpm 11).
 allowBuilds:
   '@swc/core': true      # @temporalio/worker workflow bundler
-  better-sqlite3: true   # native SQLite binding
   protobufjs: true       # Temporal gRPC protobufs
   tesseract.js: true     # OCR (postinstall)

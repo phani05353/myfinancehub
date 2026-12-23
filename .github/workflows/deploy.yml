@@ -72,8 +72,6 @@ jobs:
       HUB_DOWN_ALERT_AFTER: ${{ vars.HUB_DOWN_ALERT_AFTER }}
       HUB_DOWN_EMAIL_ENABLED: ${{ vars.HUB_DOWN_EMAIL_ENABLED }}
     steps:
-      - uses: actions/checkout@v4   # for db/check-sqlite.js below; deploy.sh pulls its own copy
-
       # The app cannot start without its database, and deploy.sh stops the old
       # container before starting the new one. So prove both logins work first:
       # if home-lab-utils has not created the database yet, fail here and leave
@@ -92,21 +90,6 @@ jobs:
             fi
           done
           echo "finance database reachable as finance and finance_ro"
-
-      # First deploy on Postgres only: the new app imports the old SQLite file when
-      # it starts. Check that every value will fit while the old app still runs
-      # (its container has better-sqlite3 and the live file). Prints row ids and
-      # columns only, never values: this log is public.
-      - name: Check the SQLite data can be imported
-        run: |
-          imported=$(PGPASSWORD="$FINANCE_PG_PASSWORD" docker exec -e PGPASSWORD homelab-shared-db \
-            psql -h homelab-shared-db -U finance -d finance -tAc \
-            "SELECT 1 FROM app_settings WHERE key = 'sqlite_imported'" 2>/dev/null || true)
-          if [ "$imported" = "1" ]; then echo "already imported"; exit 0; fi
-          if ! docker ps --format '{{.Names}}' | grep -qx home-finance; then
-            echo "::warning::home-finance is not running, so the SQLite file was not checked"; exit 0
-          fi
-          docker exec -i home-finance node - /app/data/finance.db < db/check-sqlite.js
 
       - name: Sync GitHub-managed vars into finance.env
         run: |
